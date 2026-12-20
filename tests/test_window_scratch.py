@@ -37,6 +37,19 @@ class ScratchTests(unittest.TestCase):
         self.assertTrue(self.src.exists())
         self.disk.assert_not_called()
 
+    def test_setgid_inheritance_does_not_authorize_group_access(self):
+        with self.scratch() as scratch:
+            root = scratch.root
+            scratch.directory(0).mkdir()
+        root.chmod(0o2700)
+        with self.scratch() as scratch:
+            self.assertEqual(scratch.root, root)
+            self.assertEqual(root.stat().st_mode & 0o077, 0)
+        root.chmod(0o2750)
+        with self.assertRaisesRegex(ValueError, "unsafe"):
+            with self.scratch():
+                self.fail()
+
     def test_resume_and_legacy_precedence(self):
         with self.assertRaises(SystemExit), self.scratch() as scratch:
             staged, directory = scratch.source, scratch.directory(0)

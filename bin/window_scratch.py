@@ -59,8 +59,10 @@ class WindowScratch:
         root = base.resolve() / name
         root.mkdir(mode=0o700, exist_ok=True)
         info = root.lstat()
+        # Kubernetes tmpfs volumes often inherit setgid. On a directory
+        # this controls group inheritance and grants no group access.
         if not (stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
-                and stat.S_IMODE(info.st_mode) == 0o700):
+                and stat.S_IMODE(info.st_mode) in (0o700, 0o700 | stat.S_ISGID)):
             raise ValueError("Refusing an unsafe window cache. Choose a private --window-cache-dir.")
         self.root = root
         # __exit__ does not run when acquisition itself fails.
