@@ -80,6 +80,7 @@ def bind_worker(gpu, settings, counters):
     os.environ["LTEST_CRF"] = str(settings["crf"])
     os.environ["LTEST_X265_POOLS"] = str(settings.get("x265_pools", 2))
     os.environ["KUKKIRI_NATIVE_BF16"] = "1" if settings["precision"] == "bf16" else "0"
+    os.environ["KUKKIRI_ASYNC_D2H"] = "1" if settings.get("cuda_overlap", True) else "0"
     os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     worker = SimpleNamespace(gpu=gpu, net=None, restorer=None, settings=settings, counters=counters)
@@ -270,6 +271,8 @@ def tune_workers(opts):
     cards = opts["gpus"]
     if not opts.get("input_workers"):
         opts["input_workers"] = 2 if n >= 8*cards else 1
+    if not opts.get("segment_workers"):
+        opts["segment_workers"] = min(12, 2*cards, max(1, n//12))
     if not opts.get("encoders"):
         cost = 4 + opts.get("x265_pools", 2) + opts.get("replay_threads", 2)
         opts["encoders"] = max(1, min(16, (n-2*cards*opts["input_workers"])//cost))
@@ -372,9 +375,11 @@ def track_phase(phase, work, meta, options, tasks, fn, completed):
             postfix = f"seg={len(completed)}/{n}, {field}={stats[field]}, regions={stats[regions]}"
             if window_stats:
                 latest.update(window_stats)
-                stats.update(window_stats)
+                # The per-card breakdown goes to render-timing.json instead
+                # of repeating several KiB in every terminal status line.
+                stats.update({k:v for k,v in window_stats.items() if k != "card_timings"})
                 postfix += f", win={stats['windows_done']}/{stats['windows_total']}"
-                postfix += f", ready={stats['ready_windows']}, enc={stats['encoding_segments']}"
+                postfix += f", ready={stats['ready_windows']}, prep={stats['preparing_segments']}, enc={stats['encoding_segments']}"
                 if stats["cache_blocked"]:
                     postfix += ", cache full"
             bar.set_postfix_str(postfix, refresh=False)
@@ -395,7 +400,8 @@ def track_phase(phase, work, meta, options, tasks, fn, completed):
             dispatch(tasks, fn, options, work, completed.append, tick)
         finally:
             if latest:
-                settings = ("input_workers","prefetch","encoders","replay_threads","x265_pools","batch_size")
+                settings = ("input_workers","prefetch","encoders","replay_threads","x265_pools","batch_size",
+                            "input_mode","segment_workers","cuda_overlap")
                 save(work/"render-timing.json",dict(**latest,
                      settings={k:options.get(k) for k in settings},
                      external_cache=bool(options.get("window_cache_dir")),
@@ -750,6 +756,12 @@ if __name__=="__main__":
     p.add_argument("--batch-size",type=int,default=2,help="Maximum same-shape windows per GPU batch (1..8)")
     p.add_argument("--encoders",type=int,default=0,help="CPU replay and x265 processes (0 = auto by CPU quota)")
     p.add_argument("--input-workers",type=int,default=0,help="Concurrent FFmpeg inputs per GPU (0 = auto)")
+    p.add_argument("--input-mode",choices=["auto","segment","window"],default="auto",
+                   help="Auto decodes dense segments once on fast scratch. Window decodes on demand.")
+    p.add_argument("--segment-workers",type=int,default=0,
+                   help="CPU processes preparing complete segments (0 = auto, up to 12)")
+    p.add_argument("--cuda-overlap",action=argparse.BooleanOptionalAction,default=True,
+                   help="Overlap pinned CPU/GPU transfers with BF16 window inference")
     p.add_argument("--prefetch",type=int,default=3,help="Max outstanding batches per GPU including current inference")
     p.add_argument("--replay-threads",type=int,default=2,help="Concurrent CPU compositors per encoder")
     p.add_argument("--x265-pools",type=int,default=2,help="x265 worker threads per encoder")
@@ -780,6 +792,8 @@ if __name__=="__main__":
         p.error("Expected --batch-size 1..8, --encoders 0..32 and --window-cache-gib >=1")
     if not (0<=a.input_workers<=8 and 1<=a.prefetch<=8 and 1<=a.replay_threads<=8 and 1<=a.x265_pools<=16):
         p.error("Expected --input-workers 0..8, --prefetch 1..8, --replay-threads 1..8, --x265-pools 1..16")
+    if not 0<=a.segment_workers<=32:
+        p.error("Expected --segment-workers 0..32")
     if a.window_cache_dir is not None and not a.window_cache_dir.is_absolute():
         p.error("--window-cache-dir must be absolute")
     if a.watch and a.action!="status":

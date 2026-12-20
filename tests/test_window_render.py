@@ -114,6 +114,7 @@ class WindowRenderTest(unittest.TestCase):
             args = SimpleNamespace(action="run", input=src, job_name=job, seconds=1, gpus=1,
                                    scheduler="auto", batch_size=2, encoders=1, window_cache_gib=1,
                                    window_cache_dir=root/"fast" if directory else None,
+                                   input_mode="segment" if directory else "window", segment_workers=2,
                                    input_workers=2, prefetch=3, replay_threads=2, x265_pools=4,
                                    detector="rf", rf_tiles=True, recheck=True, precision="bf16",
                                    ltx_min_size=0, compile=False, crf=16, part_mb=.01 if directory else 100,
@@ -156,7 +157,12 @@ class WindowRenderTest(unittest.TestCase):
                 self.assertEqual((counts["planned_regions"], counts["blended_regions"]), (48,48))
                 perf = h100.load(work/"render-timing.json")
                 self.assertEqual(perf["external_cache"], directory)
-                self.assertEqual(perf["decoder_starts"], 4)
+                self.assertEqual(perf["decoder_starts"], 0 if directory else 4)
+                self.assertEqual(perf["prepared_segments"], 2 if directory else 0)
+                self.assertEqual(perf["prepared_windows"], 4 if directory else 0)
+                self.assertEqual(perf["segment_decode_frames"], 24 if directory else 0)
+                self.assertEqual(perf["segment_window_frames"], 48 if directory else 0)
+                self.assertFalse(perf["card_timings"]["0"]["h2d_enabled"])
                 self.assertEqual(perf["encoding_segments"], 0)
                 self.assertEqual(perf["cache_reserved_gib"], 0)
                 for segment in h100.load(work/"regions.json")["parts"]:
@@ -212,7 +218,7 @@ class WindowRenderTest(unittest.TestCase):
                 ltx_min_size=0,max_fps=0,codec="hevc",batch=1),part=True,frame_range=(0,97),
                 input_matrix=meta["matrix"],cached_models=(detector,restorer),scratch=work/"tmp")
             opts=dict(batch_size=2,encoders=1,window_cache_gib=1,precision="bf16",crf=16,
-                      compile=False,detector="rf",gpus=1)
+                      compile=False,detector="rf",gpus=1,input_mode="segment",segment_workers=2)
             receipts=[]
             with GpuStats(["-1"],work/"stats.json","render",report=False) as stats:
                 schedule(tasks,opts,work,receipts.append,lambda *_:None,["-1"],stats,loop=simulated_gpu)

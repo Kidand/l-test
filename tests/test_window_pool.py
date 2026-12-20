@@ -15,7 +15,7 @@ sys.path[:0]=[str(ROOT/"bin"),str(ROOT)]
 from gpu_stats import GpuStats
 from long_scan import atomic, pack, save, workload
 from window_plan import Window
-from window_pool import Ready, Task, infer, save_window, schedule, valid_window
+from window_pool import Ready, Task, dense_input, infer, save_window, schedule, valid_window
 
 
 def fake_card(gpu,src,meta,opts,inbox,events,stop):
@@ -56,6 +56,23 @@ def tiny_jobs(work, count):
 
 
 class PoolTests(unittest.TestCase):
+    def test_group_only_same_native_padding(self):
+        ready = Ready()
+        for track_id, length in enumerate([10, 13, 17, 18]):
+            w = Window(track_id, 0, length-1, (0,0,32,32))
+            ready.add(Task(track_id, w, None, Path(".")))
+        groups = [sorted(t.window.length for t in ready.take(4)) for _ in range(2)]
+        self.assertCountEqual(groups, [[10,13,17],[18]])
+
+    def test_dense_input_policy(self):
+        windows = [Window(i, i*10, i*10+9, (0,0,32,32)) for i in range(3)]
+        sparse = windows[:2]+[Window(3, 700, 709, (0,0,32,32))]
+        self.assertTrue(dense_input(windows, "auto", True))
+        self.assertFalse(dense_input(windows, "auto", False))
+        self.assertFalse(dense_input(sparse, "auto", True))
+        self.assertTrue(dense_input(sparse, "segment", False))
+        self.assertFalse(dense_input(windows, "window", True))
+
     def test_finish_early_segment_before_later_long_windows(self):
         with tempfile.TemporaryDirectory() as name:
             ready = Ready()
@@ -138,6 +155,21 @@ class PoolTests(unittest.TestCase):
                          loop=fake_card,encoder=fake_encoder)
                 self.assertEqual(len(done),1)
                 self.assertEqual(stats.summary()["cards"]["0"]["windows"],0)
+
+    def test_preparation_budget_fallback_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as name:
+            work = Path(name)
+            tasks = tiny_jobs(work, 2)
+            opts = dict(crf=16,batch_size=2,encoders=1,window_cache_gib=1,input_mode="segment")
+            progress = []
+            with GpuStats(["0"], work/"stats.json", "test", report=False) as stats, \
+                    patch("segment_inputs.segment_bytes", return_value=1<<30):
+                schedule(tasks, opts, work, lambda r: None, lambda *args: progress.append(args[2]),
+                         ["0"], stats, loop=fake_card, encoder=fake_encoder)
+            self.assertEqual(progress[-1]["input_budget_fallbacks"], 2)
+            self.assertEqual(progress[-1]["prepared_windows"], 0)
+            self.assertEqual(progress[-1]["cache_reserved_gib"], 0)
+            self.assertFalse(list((work/"windows").iterdir()))
 
     def test_eight_cards_out_of_order_and_cleanup(self):
         with tempfile.TemporaryDirectory() as name:

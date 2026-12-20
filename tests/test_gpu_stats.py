@@ -65,6 +65,16 @@ class GPUStatsTests(unittest.TestCase):
         self.assertIn("s/win", report)
         self.assertIn("2.3", report)
 
+    def test_pipeline_profile_replaces_cumulative_values(self):
+        monitor = gpu_stats.GpuStats(["0"], self.path, "render", report=False)
+        monitor.profile("0", dict(h2d_bytes=1<<30, dit_s=5.0))
+        monitor.profile(0, dict(h2d_bytes=2<<30, dit_s=7.0, d2h_s=.013))
+        snapshot = monitor.summary()
+        self.assertEqual(snapshot["cards"]["0"]["pipeline"]["dit_s"], 7.0)
+        self.assertEqual(snapshot["cards"]["0"]["task_seconds"], 0)
+        self.assertIn("VAE-out", gpu_stats.table(snapshot))
+        self.assertIn("2.00", gpu_stats.table(snapshot))
+
     def test_span_excludes_warmup_and_tail_but_includes_idle_and_late_reports(self):
         with patch.object(gpu_stats.time, "monotonic", return_value=100) as clock:
             monitor = gpu_stats.GpuStats(["0", "1"], self.path, "render", report=False)

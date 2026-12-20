@@ -16,6 +16,11 @@ LOOKBACK = 12
 BLOCK_FRAC = 1 / 36
 
 
+def pad_len(n: int) -> int:
+    """Native LTX temporal extent after repeating the final input frame."""
+    return 8 * -(-(n - 1) // 8) + 1
+
+
 @dataclass
 class ClipCanvas:
     frames: list[int]

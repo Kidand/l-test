@@ -13,6 +13,7 @@ import queue
 import shutil
 import signal
 import sys
+import tempfile
 import time
 import traceback
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from long_scan import atomic, read_masks
+from kukkiri.geometry import pad_len
 from window_plan import Window, build_plan, ltx_windows
 from window_scratch import WindowScratch
 
@@ -31,6 +33,7 @@ class Task:
     previous: Window | None
     directory: Path
     decode_rect: tuple | None = None
+    input_dir: Path | None = None
 
     def path(self, window):
         return self.directory / f"{window.track_id}-{window.start}.npy"
@@ -45,8 +48,9 @@ class Task:
 
     @property
     def bucket(self):
-        # All canvases are 512 square and leads have a fixed length.
-        return self.window.length, self.previous is not None
+        # The VAE already pads each input independently to 8k+1. No extra
+        # frames are added for grouping, and the decoder trims each item.
+        return pad_len(self.window.length), self.previous is not None
 
 
 def save_window(task, result):
@@ -86,30 +90,38 @@ class Ready:
         self.groups[task.segment, task.bucket].append(task)
         self.count += 1
 
-    def chain(self, segment, windows, directory):
+    @staticmethod
+    def checkpoints(segment, windows, directory):
+        """Validate each stored output once before deciding which inputs to decode."""
+        cached = set()
+        if directory.is_dir() and any(directory.iterdir()):
+            for w in windows:
+                task = Task(segment, w, None, directory)
+                if w.previous is not None and w.previous not in cached:
+                    task.output.with_suffix(".sha256").unlink(missing_ok=True)
+                elif valid_window(task):
+                    cached.add(w.key)
+        return cached
+
+    def chain(self, segment, windows, directory, cached=None, input_dir=None):
         from window_inputs import chain_rects
-        by_key, cached, paths = {}, set(), {}
-        rects = chain_rects(windows)
-        # Don't issue thousands of failing network filesystem lookups on a fresh job.
-        resume = directory.exists() and any(directory.iterdir())
+        by_key, paths = {}, {}
+        rects = {} if input_dir is not None else chain_rects(windows)
+        if cached is None:
+            cached = self.checkpoints(segment, windows, directory)
         for w in windows:
             prior = by_key[w.previous] if w.previous is not None else None
             if w.key in by_key:
                 raise RuntimeError("Duplicate LTX window key")
             by_key[w.key] = w
-            task = Task(segment, w, prior, directory, rects.get(w.key))
+            task = Task(segment, w, prior, directory, rects.get(w.key), input_dir)
             paths[w.key] = task.output
             if prior is not None and prior.key not in cached:
-                # Invalidate the descendant even if the next attempt pauses mid-chain.
-                if resume:
-                    task.output.with_suffix(".sha256").unlink(missing_ok=True)
                 predecessor = (segment, prior.key)
                 if predecessor in self.next:
                     raise RuntimeError("Branching LTX history")
                 self.next[predecessor] = task
-            elif resume and valid_window(task):
-                cached.add(w.key)
-            else:
+            elif w.key not in cached:
                 self.add(task)
         return paths, len(cached), sum(by_key[k].length for k in cached)
 
@@ -135,7 +147,7 @@ class Ready:
                     -len(self.groups[key]), self.order[segment])
 
         # Start with the oldest ready segment, then fill from other segments
-        # with exactly the same temporal shape and lead layout.
+        # with exactly the same padded temporal shape and lead layout.
         _, bucket = min(self.groups, key=priority)
         matching = sorted((k for k in self.groups if k[1] == bucket), key=priority)
         batch = []
@@ -180,13 +192,34 @@ def infer(model, inputs, limit, oom, release):
 def _prepare(src, meta, task, readers):
     from window_inputs import prepare_window
     started = time.monotonic()
-    result = prepare_window(src, meta, task.segment, task.window, task.previous,
-                            task.path(task.previous) if task.previous is not None else None,
-                            decoder_pool=readers, decode_rect=task.decode_rect)
+    if task.input_dir is not None:
+        from segment_inputs import load_prepared
+        result = load_prepared(task)
+    else:
+        result = prepare_window(src, meta, task.segment, task.window, task.previous,
+                                task.path(task.previous) if task.previous is not None else None,
+                                decoder_pool=readers, decode_rect=task.decode_rect)
     return result, started, time.monotonic()
 
 
-def _feed(inbox, stop, pool, readers, prepared):
+def _upload(items, transfer):
+    values = [f.result() for f in items]
+    ticket = transfer.submit([v[0] for v in values])
+    return ticket, max(v[2] for v in values) - min(v[1] for v in values)
+
+
+def _publish(events, gpu, batch, outputs, timing):
+    """Report a batch only after its durable files exist. Writers run in FIFO order."""
+    try:
+        start = time.monotonic()
+        for task, result in zip(batch, outputs, strict=True):
+            save_window(task, result)
+        events.put(("done", gpu, (*timing[:-1], time.monotonic()-start, timing[-1])))
+    except BaseException:
+        events.put(("error", gpu, traceback.format_exc()))
+
+
+def _feed(inbox, stop, pool, readers, prepared, transfers, transfer):
     """Only the coordinator grants queue slots. Submit each window independently."""
     try:
         while not stop.is_set():
@@ -197,7 +230,7 @@ def _feed(inbox, stop, pool, readers, prepared):
             if batch is None:
                 break
             items = [pool.submit(_prepare, readers.src, readers.meta, task, readers) for task in batch]
-            prepared.put((batch, items))
+            prepared.put((batch, transfers.submit(_upload, items, transfer)))
     finally:
         prepared.put(None)
 
@@ -211,6 +244,8 @@ def gpu_loop(gpu, src, meta, options, inbox, events, stop):
         torch.set_num_threads(1)
         from kukkiri.ltx import LtxRestorer
         from window_inputs import DecoderPool
+        from cuda_transfer import Transfer
+        overlap = options.get("cuda_overlap", True)
         if torch.cuda.device_count() != 1:
             raise RuntimeError("Worker must see exactly one CUDA device")
         torch.cuda.set_device(0)
@@ -219,9 +254,11 @@ def gpu_loop(gpu, src, meta, options, inbox, events, stop):
         limit = options["batch_size"]
         workers = options.get("input_workers", 2)
         prepared = queue.Queue()
-        with DecoderPool(src, meta, capacity=max(workers,min(6,limit*options.get("prefetch",3)))) as readers, \
-                ThreadPoolExecutor(workers) as pool, ThreadPoolExecutor(1) as feeder:
-            feed = feeder.submit(_feed, inbox, stop, pool, readers, prepared)
+        capacity = max(workers, min(6,limit*options.get("prefetch",3)))
+        with DecoderPool(src, meta, capacity=capacity) as readers, Transfer(enabled=overlap) as transfer, \
+                ThreadPoolExecutor(workers) as pool, ThreadPoolExecutor(1) as writes, \
+                ThreadPoolExecutor(1) as transfers, ThreadPoolExecutor(1) as feeder:
+            feed = feeder.submit(_feed, inbox, stop, pool, readers, prepared, transfers, transfer)
             try:
                 # The first input can decode while the model loads and warms.
                 start = time.monotonic()
@@ -240,23 +277,21 @@ def gpu_loop(gpu, src, meta, options, inbox, events, stop):
                     batch, pending = item
                     wait = time.monotonic()
                     queue_wait = wait-start
-                    inputs, first, last = [], float("inf"), 0.0
-                    for future in pending:
-                        value, began, ended = future.result()
-                        inputs.append(value)
-                        first, last = min(began,first), max(ended,last)
-                    del pending, future, item, value
+                    ticket, prepare_s = pending.result()
+                    inputs = transfer.take(ticket)
+                    del pending, item, ticket
                     start = time.monotonic()
                     outputs,sizes,limit = infer(model,inputs,limit,torch.OutOfMemoryError,torch.cuda.empty_cache)
-                    torch.cuda.synchronize()
+                    if not getattr(model, "outputs_ready", False):
+                        torch.cuda.synchronize()
                     inference_s = time.monotonic()-start
-                    writing = time.monotonic()
-                    for task,result in zip(batch,outputs,strict=True):
-                        save_window(task,result)
+                    profile = model.profile() if hasattr(model, "profile") else {}
                     detail = dict(started_at=start, queue_wait=queue_wait, prepare_wait=start-wait,
-                                  hits=readers.hits, misses=readers.misses)
-                    events.put(("done",gpu,(inference_s,sizes,limit,last-first,time.monotonic()-writing,detail)))
-                    del batch,inputs,outputs,result
+                                  hits=readers.hits, misses=readers.misses,
+                                  transfers=transfer.stats(), profile=profile)
+                    timing = (inference_s,sizes,limit,prepare_s,detail)
+                    writes.submit(_publish, events, gpu, batch, outputs, timing)
+                    del batch,inputs,outputs
             finally:
                 if not feed.done():
                     inbox.put(None)
@@ -293,15 +328,49 @@ def _plan(task):
     return windows
 
 
+def _init_inputs():
+    # CPU-only processes must never acquire a CUDA context.
+    os.environ.update(CUDA_VISIBLE_DEVICES="", KUKKIRI_DEVICE="cpu", LTEST_PROGRESS="off")
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    import torch
+    torch.set_num_threads(1)
+
+
+def dense_input(windows, mode, external):
+    """Estimate seek cost conservatively. Sparse segments can skip most of the timeline."""
+    if not windows or mode == "window":
+        return False
+    if mode == "segment":
+        return True
+    if not external or len(windows) < 3:
+        return False
+    span = max(w.end for w in windows) - min(w.start for w in windows) + 1
+    return span <= sum(w.length for w in windows) + 48 * (len(windows)-1)
+
+
+def _load_plan(task, scratch):
+    row = task[3]
+    segment = row["start"]
+    directory = scratch.directory(segment)
+    if directory.is_symlink():
+        raise ValueError("Refusing a linked window cache")
+    directory.mkdir(exist_ok=True,mode=0o700)
+    windows = _plan(task) if row["ltx"] else []
+    cached = Ready.checkpoints(segment, windows, directory)
+    return directory, windows, cached
+
+
 def schedule(tasks, opts, work, record, tick, ids, stats, *, loop=gpu_loop, encoder=_encode):
     """Dynamic window work queue with bounded scratch space and parallel CPU replay."""
     src, meta = tasks[0][:2]
-    with WindowScratch(src, meta, work, opts) as scratch:
+    with WindowScratch(src, meta, work, opts) as scratch, \
+            tempfile.TemporaryDirectory(dir=scratch.root or scratch.legacy, prefix=".inputs-") as inputs:
         local = [(scratch.source, *t[1:]) for t in tasks]
-        return _schedule(local, opts, work, record, tick, ids, stats, scratch, loop, encoder)
+        return _schedule(local, opts, work, record, tick, ids, stats, scratch, Path(inputs), loop, encoder)
 
 
-def _schedule(tasks, opts, work, record, tick, ids, stats, scratch, loop, encoder):
+def _schedule(tasks, opts, work, record, tick, ids, stats, scratch, inputs, loop, encoder):
+    from segment_inputs import segment_bytes, prepare_segment
     src,meta = tasks[0][:2]
     ctx = mp.get_context("spawn")
     events,stop = ctx.Queue(),ctx.Event()
@@ -313,25 +382,49 @@ def _schedule(tasks, opts, work, record, tick, ids, stats, scratch, loop, encode
     depth = opts.get("prefetch", 3)
     max_active = len(ids)*opts["batch_size"]*depth + opts["encoders"]*2
     decoder_counts = {}
+    card_timings = {}
+    mode = opts.get("input_mode", "auto")
+    preparers = opts.get("segment_workers") or max(1, len(ids))
+    preparing = {}
+    inputs_stats = dict(prepared_segments=0, prepared_windows=0, segment_decode_frames=0,
+                        segment_window_frames=0, segment_prepare_s=0., input_budget_fallbacks=0)
     cache_stall = 0.
     last_tick = time.monotonic()
     waiting_cache = False
     max_bytes = opts["window_cache_gib"] * (1 << 30)
     bytes_active = cursor = complete = windows_done = cached = 0
     windows_total = sum(t[3]["windows"] for t in tasks)
+    seeded = False
+    early_heads = 0
 
-    def launch(gpu, batch):
+    def startup(gpu):
         if gpu not in children:
             inboxes[gpu] = ctx.Queue()
             inflight[gpu] = deque()
             proc = ctx.Process(target=loop,args=(gpu,src,meta,opts,inboxes[gpu],events,stop))
             proc.start()
             children[gpu] = proc
+
+    def launch(gpu, batch):
+        nonlocal seeded
+        seeded = True
+        startup(gpu)
         inflight[gpu].append(batch)
         inboxes[gpu].put(batch)
 
+    def activate(st):
+        nonlocal cached, windows_done
+        paths,hits,_ = ready.chain(st.segment, st.windows, st.directory, st.cached, st.input_dir)
+        cached += hits
+        windows_done += hits
+        st.paths = paths
+        st.remaining = len(st.windows)-hits
+        st.submitted = False
+        active[st.segment] = st
+
     try:
         with ThreadPoolExecutor(2, thread_name_prefix="plan") as planners, \
+                ProcessPoolExecutor(max_workers=preparers,mp_context=ctx,initializer=_init_inputs) as builders, \
                 ProcessPoolExecutor(max_workers=opts["encoders"],mp_context=ctx,
                                     initializer=_init_encoder,initargs=(opts,counters)) as pool:
             while complete < len(tasks):
@@ -342,7 +435,8 @@ def _schedule(tasks, opts, work, record, tick, ids, stats, scratch, loop, encode
                 # the encoder commits its verified segment and deletes the cache.
                 limited = False
                 while (not paused and cursor<len(tasks) and len(planning)<4
-                       and len(active)+len(planning)<max_active):
+                       and len(preparing)+len(planning)<preparers+2
+                       and len(active)+len(planning)+len(preparing)<max_active):
                     task = tasks[cursor]
                     row = task[3]
                     size = row["ltx_with_overlap"] * 512*512*3 + row["windows"]*4096
@@ -351,32 +445,59 @@ def _schedule(tasks, opts, work, record, tick, ids, stats, scratch, loop, encode
                     if bytes_active+size > max_bytes:
                         limited = True
                         break
-                    future = planners.submit(_plan, task) if row["ltx"] else None
+                    future = planners.submit(_load_plan, task, scratch)
                     planning[cursor] = (future, size)
                     bytes_active += size
                     cursor += 1
 
                 for index, (future, size) in list(planning.items()):
-                    if paused or (future and not future.done()):
+                    if paused or not future.done():
                         continue
                     del planning[index]
                     task = tasks[index]
                     segment = task[3]["start"]
-                    directory = scratch.directory(segment)
-                    if directory.is_symlink():
-                        raise ValueError("Refusing a linked window cache")
-                    directory.mkdir(exist_ok=True,mode=0o700)
-                    windows = future.result() if future else []
-                    paths,hits,frames = ready.chain(segment,windows,directory)
-                    cached += hits
-                    windows_done += hits
-                    active[segment] = SimpleNamespace(index=index,task=task,size=size,paths=paths,
-                        remaining=len(windows)-hits,frames=frames,directory=directory,submitted=False)
+                    directory, windows, hits = future.result()
+                    st = SimpleNamespace(index=index, task=task, segment=segment, size=size,
+                                         directory=directory, input_dir=None, input_size=0,
+                                         windows=windows, cached=hits)
+                    missing = [w for w in windows if w.key not in hits]
+                    if dense_input(missing, mode, scratch.root is not None):
+                        extra = segment_bytes(missing)
+                        if bytes_active + extra <= max_bytes:
+                            st.input_size = extra
+                            st.input_dir = inputs/f"{segment:09d}"
+                            st.input_dir.mkdir(mode=0o700)
+                            bytes_active += extra
+                            future = builders.submit(prepare_segment,src,meta,segment,missing,st.input_dir)
+                            preparing[future] = st
+                            # Overlap loading with the first segment decodes.
+                            # Count only independent, uncached chain heads.
+                            if not seeded and early_heads < len(ids):
+                                early_heads += sum(w.previous is None or w.previous in hits for w in missing)
+                                for gpu in ids[:early_heads]:
+                                    startup(gpu)
+                            continue
+                        # Keep the same geometry, sampling and precision when
+                        # there is room for outputs but not the input cache.
+                        inputs_stats["input_budget_fallbacks"] += 1
+                    activate(st)
+
+                for future, st in list(preparing.items()):
+                    if not future.done():
+                        continue
+                    data = future.result()
+                    del preparing[future]
+                    inputs_stats["prepared_segments"] += 1
+                    inputs_stats["prepared_windows"] += data["windows"]
+                    inputs_stats["segment_decode_frames"] += data["decoded_frames"]
+                    inputs_stats["segment_window_frames"] += data["window_frames"]
+                    inputs_stats["segment_prepare_s"] += data["seconds"]
+                    activate(st)
 
                 # Seed one full batch per device if the initial plans are
                 # small. Never wait for dependent windows or for free bytes.
-                seeding = (not children and ready.count < sum(limits.values())
-                           and (planning or (cursor < len(tasks) and not limited and len(active) < max_active)))
+                seeding = (not seeded and ready.count < sum(limits.values())
+                           and (planning or preparing or (cursor < len(tasks) and not limited and len(active) < max_active)))
                 if not paused and not seeding:
                     # Feed idle devices before reserving extra decode slots.
                     for level in range(depth):
@@ -401,8 +522,10 @@ def _schedule(tasks, opts, work, record, tick, ids, stats, scratch, loop, encode
                     complete += 1
                     changed = True
                 if paused and not encoding and not any(inflight.values()):
+                    for future in preparing:
+                        future.cancel()
                     raise SystemExit("Paused. Repeat the same command to resume saved windows.")
-                if (not changed and not planning and cursor == len(tasks) and not any(inflight.values())
+                if (not changed and not planning and not preparing and cursor == len(tasks) and not any(inflight.values())
                         and not encoding and not ready.count and not any(not st.remaining for st in active.values())):
                     raise RuntimeError("Window scheduler has no runnable work")
                 try:
@@ -426,6 +549,8 @@ def _schedule(tasks, opts, work, record, tick, ids, stats, scratch, loop, encode
                             for key in ("prepare_wait", "queue_wait"):
                                 stats.record(gpu,seconds=timing[key],kind=key)
                             decoder_counts[gpu] = timing["hits"], timing["misses"]
+                            card_timings[gpu] = {**timing["transfers"], **timing["profile"]}
+                            stats.profile(gpu, card_timings[gpu])
                         if limit < limits[gpu]:
                             print(f"GPU {gpu}: reduced batch size to {limit} after OOM, precision unchanged.",file=sys.stderr)
                             limits[gpu] = limit
@@ -438,8 +563,12 @@ def _schedule(tasks, opts, work, record, tick, ids, stats, scratch, loop, encode
                         for task in batch:
                             ready.finish(task, gpu)
                             state = active[task.segment]
-                            state.frames += task.window.length
                             state.remaining -= 1
+                            if not state.remaining and state.input_dir is not None:
+                                # Only the durable inference results are needed for encoding.
+                                shutil.rmtree(state.input_dir)
+                                bytes_active -= state.input_size
+                                state.input_dir = None
                         windows_done += len(batch)
                 # Frame progress reflects actual output writes. Window counts
                 # let users see GPU progress before compositing a whole segment.
@@ -447,12 +576,15 @@ def _schedule(tasks, opts, work, record, tick, ids, stats, scratch, loop, encode
                 if waiting_cache:
                     cache_stall += now-last_tick
                 last_tick = now
-                waiting_cache = limited and not ready.count and not planning and not any(inflight.values())
+                waiting_cache = limited and not ready.count and not planning and not preparing and not any(inflight.values())
                 tick({st.index:counters[st.index] for st in active.values()},changed,
                      dict(windows_done=windows_done,windows_total=windows_total,
                           cached_windows=cached,ready_windows=ready.count,
                           inflight_batches=sum(map(len,inflight.values())), active_segments=len(active),
                           encoding_segments=len(encoding), planning_segments=len(planning),
+                          preparing_segments=len(preparing), **inputs_stats,
+                          transfer_fallbacks=sum(r["h2d_fallbacks"] for r in card_timings.values()),
+                          card_timings=card_timings.copy(),
                           queued_for_encoding=sum(not st.remaining and not st.submitted for st in active.values()),
                           cache_reserved_gib=round(bytes_active/(1<<30),3), cache_limit_gib=opts["window_cache_gib"],
                           cache_blocked=waiting_cache, cache_wait_s=round(cache_stall,2),

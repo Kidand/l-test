@@ -102,11 +102,25 @@ tail -f work/test.log
 
 - `--scheduler auto` 在 BF16 且 `--ltx-min-size 0` 时采用窗口调度，这是默认值。混合轻量模型或 INT8 的任务自动使用原分段调度。可用 `--scheduler segment` 复现旧调度。
 - 在窗口模式下，调度器优先让空闲卡领到任务。不同分段、不同目标的窗口可以并发。同一轨迹的续窗必须等待前序结果，使用原始 96 帧窗口、12 帧重叠和 9 帧重投影参考。没有足够的独立任务时，加载阶段、片尾或单条长轨迹仍可能出现空闲。
-- 每张卡并行预取多批裁剪输入，只将长度一致、参考条件布局一致的窗口沿批维度合并。VAE 仍逐窗编解码，去噪器按批执行，随机种子、两步采样、BF16 路径、512² 画布、羽化和输出编码设置保持不变。显存不足只缩小该卡批次重试，单窗仍失败时保留断点并报错。
+- 每张卡并行预取多批裁剪输入，只将按 LTX 原有规则补齐到同一长度、参考条件布局一致的窗口沿批维度合并。每窗独立补至 `8k+1` 帧并按原始长度输出，例如 95 帧和 96 帧均补到 97 帧。VAE 仍逐窗编解码，去噪器按批执行，随机种子、两步采样、BF16 路径、512² 画布、羽化和输出编码设置保持不变。显存不足只缩小该卡批次重试，单窗仍失败时保留断点并报错。
 - `--batch-size` 允许 1–8。建议先用 2，显存有余量且就绪队列充足时再实测 4。批量越大不一定越快。比较时使用相同素材、不同输入文件名主干，避免复用旧结果。若要避免批量计算引入舍入差异，可保留窗口调度并用 `--batch-size 1`。
 - 默认按容器的 CPU 配额估算编码进程数，最多自动启动 16 个。可用 `--encoders` 显式指定。每个编码进程默认用 2 个贴回线程，按原帧序写入 x265。每个窗口的缓存映射按需读取，避免复制整窗。分段贴回和编码与 GPU 推理并行。
-- `--input-workers` 控制每卡的 FFmpeg 输入线程数，默认根据 CPU 配额选 1 或 2。`--prefetch 3` 允许每卡最多有 3 批在途，含当前批。可兼容的相邻窗口会复用本卡解码管道和重叠帧，未命中时依旧精确寻址。调度器会尽早完成先加入的分段，让编码及时启动。
-- `--window-cache-gib 24` 是默认无损窗口预算。每个分段从规划到编码完成期间都预留空间。该预算不包括模型、输入副本、在途批次、内存开销和已编码分段。增大预算可以减少等待，但无法消除长时间的编码积压。
+- `--input-workers` 控制每卡读入窗口和准备参考帧的线程数，默认根据 CPU 配额选 1 或 2。`--prefetch 3` 允许每卡最多有 3 批在途，含当前批。可兼容的相邻窗口会复用本卡解码管道和重叠帧，未命中时依旧精确寻址。调度器会尽早完成先加入的分段，让编码及时启动。
+- `--window-cache-gib 24` 是默认无损窗口预算。输入窗口缓存和推理结果共用这一上限。分段推理结束后释放对应的输入缓存，分段编码校验后释放推理结果。另需为完整源视频副本、在途批次、模型、进程内存和已编码分段预留空间。增大预算可以减少等待，但无法消除长时间的编码积压。
+
+### 输入准备和 CUDA 传输
+
+- 默认 `--input-mode auto`。指定 `--window-cache-dir` 后，对窗口密集的分段只启动一次 FFmpeg，按时间顺序解码并给各个区域生成 512² 的无损 BGR 输入。重叠窗口共用同一批源帧。续窗保留未缩放的参考区域，待前驱结果写完再做投影。已命中断点的窗口跳过准备。
+- `--input-mode segment` 允许在普通工作盘上使用分段解码。`--input-mode window` 保持原有的按需解码。自动模式会把稀疏分段分给按需路径。若没有足够预算同时保存该段输入和结果，程序也会按需解码。临时输入在正常退出或暂停时清理。
+- `--segment-workers` 控制整机同时准备分段的进程数，默认按 CPU 配额和卡数选择，自动值上限 12。模型加载可以和首批分段解码重叠。提高这个值会增加 CPU、内存和临时盘压力。
+- `--cuda-overlap` 默认开启。每批像素和参考帧一次打包到锁页内存，在独立 CUDA 流上传。BF16 常驻模型可在下一窗 VAE 解码时回传上一窗结果，整批确认数值有效后再异步写入文件。依赖该批的窗口仍会等待写入成功。锁页内存不足时回退到同步路径。可用 `--no-cuda-overlap` 对照测试。
+- 空闲卡上可用以下命令检查异步路径与同步参考的差异。前两条仅用合成张量，最后一条需要已下载的模型。测试时不要和生产任务共用 GPU。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python tests/test_cuda_transfer.py -v
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python tests/test_ltx_output.py -v
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python scripts/check_model.py --batch-size 2 --frames 96 --mixed-lengths
+```
 
 ### 大内存八卡服务器
 
@@ -115,6 +129,7 @@ tail -f work/test.log
 ```bash
 .venv/bin/python -u bin/h100.py run input/ --expected-parts 27 --job-name full-v2 \
   --gpus 8 --precision bf16 --scheduler window --batch-size 2 --input-workers 2 --prefetch 3 \
+  --input-mode auto --segment-workers 12 --cuda-overlap \
   --encoders 14 --replay-threads 2 --x265-pools 4 --window-cache-dir /dev/shm \
   --window-cache-gib 160 --part-mb 100 --progress on
 ```
@@ -138,6 +153,8 @@ tail -f work/test.log
 - `Active%` 是本卡第一次推理开始到最后一次已完成推理结束之间的平均利用率。`LTX%` 是该区间内推理墙钟时间的占比。`Avg%` 仍统计整个阶段，包含加载和等待最终编码的时间。
 - `PrepWait(s)` 是 GPU 工作进程实际阻塞等待输入的秒数，`QueueWait(s)` 是两批之间等待调度的秒数。它们在批次完成时计入统计。`Since(s)` 是距最近一次已报告推理结束的时间，阶段完成后显示为 `Tail(s)`。
 - `status.json` 在修复期间报告 `ready_windows`、`inflight_batches`、`queued_for_encoding`、`encoding_segments`、`cache_reserved_gib` 和 `cache_wait_s`。若队列空且持续等待缓存，先检查编码并发和临时盘。若队列充足但输入等待长，优先调节输入并发。
+- `gpu-render.json` 的每卡 `pipeline` 字段和 `gpu_stats.py` 第三张表展示上传量、锁页打包及提交时间、回退次数，以及 VAE 编码、DiT 去噪、VAE 解码、回传的累计 CUDA 秒数。打包时间含 CPU 复制。异步回传能与计算重叠，不能将这些数据相加作为总时长。可用 `KUKKIRI_LTX_PROFILE=0` 关闭 CUDA 事件计时。
+- `prepared_segments`、`prepared_windows` 分别是已准备的分段和窗口数，`segment_decode_frames` 是这些分段实际解码的源帧数，`segment_window_frames` 包含多轨和重叠的帧次。`decoder_starts` 和 `decoder_hits` 只统计按需路径。`input_budget_fallbacks` 记录因缓存预算不足而改为按需解码的段数。
 - `render-timing.json` 保存本轮队列、解码器复用、预算和等待汇总。`regions.json` 中每段的 `replay_timing` 区分解码读取、窗口打开、贴回线程累计耗时、写管道阻塞与关闭编码器的时间。已完成分段的统计包含重启前保留的记录。
 
 前台运行时，终端自动显示 `tqdm`。扫描、修复和复检各有一条进度条，主进程汇总各卡的帧数、速度、预计剩余时间和已完成分段。扫描条的 `ltx`、修复条的 `restored` 仅统计已经写入断点的分段。当前帧数还包括各卡正在处理的部分，恢复任务时从已确认的断点继续。模型下载与校验、成片合并、解码验证和下载分片也有进度提示。

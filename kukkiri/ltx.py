@@ -14,6 +14,7 @@ import torch
 from safetensors.torch import load_file
 
 from kukkiri.device import rocm
+from kukkiri.geometry import pad_len
 
 logger = logging.getLogger(__name__)
 
@@ -538,10 +539,6 @@ def _vae_tiles():
     return TileSizeConfig(frames=DimensionSizeConfig(tile_size=VAE_TILE_FRAMES, overlap=VAE_TILE_OVERLAP))
 
 
-def pad_len(n: int) -> int:
-    return 8 * -(-(n - 1) // 8) + 1
-
-
 def _stack_states(states):
     """Concatenate complete windows on B, never along the attention token axis."""
     first = states[0]
@@ -565,8 +562,55 @@ def _stack_states(states):
                    denoise_mask=first.denoise_mask.with_same_values(masks))
 
 
+def _stamp(stream):
+    event = torch.cuda.Event(enable_timing=True)
+    event.record(stream)
+    return event
+
+
+class _OutputBatch:
+    """Queue each finished window on a private D2H stream, then validate once."""
+
+    def __init__(self, stream, lengths, spatial):
+        self.stream = stream
+        self.copies = []
+        storage = torch.empty((sum(lengths), *spatial), dtype=torch.uint8, device="cpu", pin_memory=True)
+        self.pixels = storage.split(lengths, dim=0)
+        self.valid = torch.empty((len(lengths), 2), dtype=torch.bool, device="cpu", pin_memory=True)
+
+    def put(self, index, pixels, valid, *, profile=False):
+        if pixels.shape != self.pixels[index].shape:
+            raise RuntimeError("LTX returned an unexpected decoded window shape")
+        # Wait for this window only. Subsequent VAE work on the producer stream
+        # can overlap the copy. Keep the CUDA allocator from reusing either
+        # source until the separate copy stream has consumed it.
+        self.stream.wait_stream(torch.cuda.current_stream(pixels.device))
+        with torch.cuda.stream(self.stream):
+            if profile:
+                begin = _stamp(self.stream)
+            for src, dst in ((pixels, self.pixels[index]), (valid, self.valid[index])):
+                src.record_stream(self.stream)
+                dst.copy_(src, non_blocking=True)
+            if profile:
+                self.copies.append((begin, _stamp(self.stream)))
+
+    def results(self):
+        flags = self.valid.numpy()
+        if not flags.all():
+            index, field = np.argwhere(~flags)[0]
+            stage = "decoder input" if field == 0 else "decoded frames"
+            raise RuntimeError(f"kiyo-ltx produced invalid values (NaN or Inf) in {stage} of batch item {index}")
+        return [pixels.numpy() for pixels in self.pixels]
+
+
 class LtxRestorer:
     canvas = 512
+    # Both transfer paths return CPU arrays that are immediately safe to read.
+    outputs_ready = True
+    _output_stream = None
+    _schedule = None
+    _batch_context = None
+    _timings = None
 
     def __init__(self, weights_dir: str | Path, device: str = "cuda", compile: bool = True,
                  resident_blocks: int | None = None, strength: float = 1.0, adapter: Path | None = None,
@@ -586,6 +630,14 @@ class LtxRestorer:
         self.device, self.dtype = torch.device(device), torch.bfloat16
         older = torch.cuda.get_device_capability(self.device)[0] < 8
         self.vae_dtype = torch.float16 if older else self.dtype
+        self._schedule = self._batch_context = None
+        self._output_stream = None
+        self._timings = None
+        if (self.device.type == "cuda" and not older and resident_blocks is None
+                and os.getenv("KUKKIRI_NATIVE_BF16") == "1" and os.getenv("KUKKIRI_ASYNC_D2H", "1") != "0"):
+            self._output_stream = torch.cuda.Stream(device=self.device)
+            if os.getenv("KUKKIRI_LTX_PROFILE", "1") != "0":
+                self._timings = dict(vae_encode_s=0., dit_s=0., vae_decode_s=0., d2h_s=0.)
         self.context = load_file(str(prompt))["video_encoding"].to(self.device, self.dtype)
         try:
             self.model = _load_transformer(tr, self.device, resident_blocks, (adapter or lora_path(weights_dir, version), extra) if extra else None,
@@ -664,7 +716,7 @@ class LtxRestorer:
 
     @torch.inference_mode()
     def restore_batch(self, crops_list, leads_list=None) -> list[np.ndarray]:
-        """Denoise independent, equally shaped windows in one Transformer batch.
+        """Denoise independent windows with matching padded latent layouts.
 
         OOM errors propagate so the GPU worker can shrink the batch.
         """
@@ -684,8 +736,11 @@ class LtxRestorer:
         if lead_shape is not None and (lead_shape[1:] != shape[1:] or not 0 < lead_shape[0] <= shape[0]):
             raise ValueError("Lead must match the window's spatial shape and fit its duration")
         for crops, lead in zip(crops_list, leads_list, strict=True):
-            if tuple(crops.shape) != shape or (None if lead is None else tuple(lead.shape)) != lead_shape:
-                raise ValueError("Batch windows and leads must have identical layouts")
+            if (crops.ndim != 4 or crops.shape[0] < 1 or tuple(crops.shape[1:]) != shape[1:]
+                    or pad_len(crops.shape[0]) != pad_len(shape[0])
+                    or (None if lead is None else tuple(lead.shape)) != lead_shape
+                    or (lead is not None and len(lead) > len(crops))):
+                raise ValueError("Batch windows and leads must have identical padded layouts")
         if count == 1:
             return [self.restore_canvas(crops_list[0], leads_list[0])]
         token = limits.begin()
@@ -765,36 +820,54 @@ class LtxRestorer:
         state = _build_state(spec, tools, GaussianNoiser(generator=g), self.dtype, self.device)
         return state, tools, tiles, g
 
+    def _denoise_inputs(self, count):
+        # The two-step schedule and Kiyo context are fixed for this worker.
+        # Keep at most the largest context batch, including after OOM retries.
+        if self._schedule is None:
+            sigmas = torch.tensor(SIGMAS, device="cpu")
+            self._schedule = sigmas, sigmas.to(self.device, non_blocking=True)
+        context = self.context
+        if count > 1:
+            if context.shape[0] != 1:
+                raise ValueError("Expected one shared Kiyo prompt")
+            if self._batch_context is None or self._batch_context.shape[0] < count:
+                self._batch_context = torch.cat([context] * count, dim=0)
+            context = self._batch_context[:count]
+        return context, *self._schedule
+
     def _denoise(self, state, count):
         from ltx_core.components.diffusion_steps import EulerDiffusionStep
         from ltx_pipelines.utils.denoisers import SimpleDenoiser
         from ltx_pipelines.utils.samplers import _step_state
 
-        context = self.context
-        if count > 1:
-            if context.shape[0] != 1:
-                raise ValueError("Expected one shared Kiyo prompt")
-            context = torch.cat([context] * count, dim=0)
-        sigmas = torch.tensor(SIGMAS)
-        device_sigmas = sigmas.to(self.device)
+        context, sigmas, device_sigmas = self._denoise_inputs(count)
         for i in range(len(SIGMAS) - 1):
             # SimpleDenoiser expands the scalar schedule entry to (B,) internally.
             res, _ = SimpleDenoiser()(self.model, state, None, device_sigmas, i, context, None)
             state = _step_state(state, res.denoised, EulerDiffusionStep(), sigmas, i)
         return state.latent
 
-    def _decode_window(self, state, tools, tiles, g, n):
+    def _decode_window(self, state, tools, tiles, g, n, *, deferred=False):
         out = tools.unpatchify(tools.clear_conditioning(state)).latent
-        if not torch.isfinite(out).all():
-            raise RuntimeError("kiyo-ltx produced invalid values (NaN): please report this with the log")
+        valid_latent = torch.isfinite(out).all()
+        if not deferred and not valid_latent:
+            raise RuntimeError("kiyo-ltx produced invalid values (NaN or Inf) in decoder input")
         if self.resident_blocks is not None:
             del state
             self._drain()
             torch.cuda.empty_cache()
-        frames = torch.cat(list(self.decoder.decode_video(out.to(self.vae_dtype), tiles, g)))
-        if not torch.isfinite(frames[:n]).all():
-            raise RuntimeError("kiyo-ltx produced invalid values (NaN): please report this with the log")
-        out = (frames[:n].float().clamp(0, 1) * 255 + 0.5).to(torch.uint8).flip(-1)
+        chunks = list(self.decoder.decode_video(out.to(self.vae_dtype), tiles, g))
+        frames = (chunks[0] if len(chunks) == 1 else torch.cat(chunks))[:n]
+        del chunks
+        valid_frames = torch.isfinite(frames).all()
+        if deferred:
+            # Preserve the original FP32 rounding and BGR conversion. Use one
+            # temporary FP32 buffer, without modifying decoder-owned tensors.
+            pixels = frames.to(torch.float32, copy=True).clamp_(0, 1).mul_(255).add_(0.5)
+            return pixels.to(torch.uint8).flip(-1).contiguous(), torch.stack((valid_latent, valid_frames))
+        if not valid_frames:
+            raise RuntimeError("kiyo-ltx produced invalid values (NaN or Inf) in decoded frames")
+        out = (frames.float().clamp(0, 1) * 255 + 0.5).to(torch.uint8).flip(-1)
         self._drain()
         out = out.cpu().numpy()
         if self.resident_blocks is not None:
@@ -802,20 +875,74 @@ class LtxRestorer:
             torch.cuda.empty_cache()
         return out
 
+    def _output_batch(self, windows):
+        if self._output_stream is None:
+            return None
+        lengths = [len(w) for w in windows]
+        spatial = windows[0].shape[1:]
+        if sum(lengths) * int(np.prod(spatial)) > _pin_budget():
+            return None
+        try:
+            return _OutputBatch(self._output_stream, lengths, spatial)
+        except (RuntimeError, MemoryError) as exc:
+            if not (isinstance(exc, (torch.OutOfMemoryError, MemoryError)) or
+                    any(s in str(exc).lower() for s in ("out of memory", "cannot allocate memory",
+                                                        "pin_memory allocator", "pinned memory"))):
+                raise
+            logger.warning("kiyo-ltx: insufficient pinned RAM, using synchronous output transfers")
+            self._output_stream = None
+            return None
+
+    def profile(self) -> dict:
+        """Cumulative CUDA seconds for completed batches. Copies overlap computation."""
+        return dict(self._timings or {})
+
     def _restore_group(self, windows, leads):
         from kukkiri import health
 
         start = time.perf_counter()
+        transfer = self._output_batch(windows)
+        trace = transfer is not None and self._timings is not None and not getattr(self, "_warming", False)
+        if trace:
+            stream = torch.cuda.current_stream(self.device)
+            begin = _stamp(stream)
         # Keep VAE inference per sample to bound peak activation memory. The two
         # expensive DiT passes each see the full batch, with separate token streams.
         prepared = [self._prepare_window(x, lead) for x, lead in zip(windows, leads, strict=True)]
+        if trace:
+            encoded = _stamp(stream)
         latent = self._denoise(_stack_states([p[0] for p in prepared]), len(prepared))
+        if trace:
+            denoised = _stamp(stream)
         if latent.shape[0] != len(prepared):
             raise RuntimeError("LTX returned an unexpected batch size")
         outputs = []
-        for i, (state, tools, tiles, generator) in enumerate(prepared):
-            item = replace(state, latent=latent[i:i + 1])
-            outputs.append(self._decode_window(item, tools, tiles, generator, len(windows[i])))
+        try:
+            for i, (state, tools, tiles, generator) in enumerate(prepared):
+                item = replace(state, latent=latent[i:i + 1])
+                args = item, tools, tiles, generator, len(windows[i])
+                if transfer is None:
+                    outputs.append(self._decode_window(*args))
+                else:
+                    pixels, valid = self._decode_window(*args, deferred=True)
+                    if trace and i == len(prepared) - 1:
+                        # The final transfer waits on this event's stream, so
+                        # no extra event or device synchronization is needed.
+                        decoded = _stamp(stream)
+                    transfer.put(i, pixels, valid, profile=trace)
+                    del pixels, valid
+        finally:
+            # An OOM on a later item must also drain earlier copies before
+            # the worker frees buffers and retries a smaller batch.
+            if transfer is not None:
+                transfer.stream.synchronize()
+        if transfer is not None:
+            outputs = transfer.results()
+            if trace:
+                self._timings["vae_encode_s"] += begin.elapsed_time(encoded) / 1000
+                self._timings["dit_s"] += encoded.elapsed_time(denoised) / 1000
+                self._timings["vae_decode_s"] += denoised.elapsed_time(decoded) / 1000
+                self._timings["d2h_s"] += sum(a.elapsed_time(b) for a, b in transfer.copies) / 1000
         if not getattr(self, "_warming", False):
             # Health logging expects amortized seconds per clip.
             health.ltx_seconds.extend([(time.perf_counter() - start) / len(outputs)] * len(outputs))

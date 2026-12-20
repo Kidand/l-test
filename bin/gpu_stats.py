@@ -125,6 +125,7 @@ class GpuStats:
         self._metrics = {}
         self._history = {}
         self._ltx_span = {}
+        self._pipeline = {}
         self._tasks = {g: _timings() for g in self.ids}
         self._kinds = {g: {} for g in self.ids}
         self._failures = 0
@@ -147,6 +148,11 @@ class GpuStats:
         if value and value != "none":
             with self._lock:
                 self._bindings[str(gpu)] = value if value.startswith(("gpu-", "mig-")) else "gpu-"+value
+
+    def profile(self, gpu, counters):
+        """Workers report cumulative transfer and CUDA event counters, not deltas."""
+        with self._lock:
+            self._pipeline[str(gpu)] = dict(counters)
 
     def record(self, gpu, *, seconds, windows=0, frames=0, batches=0, segments=0,
                batch_size=0, kind="task", uuid=None, started_at=None):
@@ -213,6 +219,7 @@ class GpuStats:
                 if key is not None:
                     count, average = self._history[key].between(first, last)
         return dict(**_snapshot(self._tasks[gpu]),
+                    pipeline=self._pipeline.get(gpu, {}).copy(),
                     by_kind={kind: _snapshot(row) for kind, row in kinds.items()},
                     first_ltx_s=first_s, last_ltx_s=last_s, active_s=active_s, tail_s=tail,
                     active_samples=count, active_util_avg_pct=average, ltx_duty_pct=duty,
@@ -328,6 +335,14 @@ def table(snapshot):
                 f"{number(row.get('active_util_avg_pct')):>8} {row.get('active_samples', 0):>8} "
                 f"{number(row.get('ltx_duty_pct')):>6} {number(row.get('prepare_wait_s')):>12} "
                 f"{number(row.get('queue_wait_s')):>13} {number(row.get('tail_s')):>8}")
+    if any(row.get("pipeline") for row in snapshot["cards"].values()):
+        lines.extend(["", "GPU      H2D GiB  Stage(s)  Fallbacks  VAE-in(s)    DiT(s)  VAE-out(s)  D2H(s)"])
+        for gpu, row in snapshot["cards"].items():
+            p = row.get("pipeline", {})
+            lines.append(
+                f"{gpu:<8} {p.get('h2d_bytes',0)/(1<<30):>7.2f} {number(p.get('h2d_enqueue_s')):>9} "
+                f"{p.get('h2d_fallbacks',0):>10} {number(p.get('vae_encode_s')):>10} "
+                f"{number(p.get('dit_s')):>9} {number(p.get('vae_decode_s')):>11} {number(p.get('d2h_s')):>7}")
     return "\n".join(lines)
 
 
