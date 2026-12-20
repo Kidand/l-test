@@ -29,7 +29,7 @@ os.environ.update(KUKKIRI_NVVIDEO="0", KUKKIRI_DEVICE="cuda", KUKKIRI_DETECTOR="
 WEIGHTS = Path(os.getenv("KUKKIRI_WEIGHTS_ROOT", ROOT/"weights")).expanduser().resolve()
 os.environ["KUKKIRI_WEIGHTS_ROOT"] = str(WEIGHTS)
 MODEL = "ltx-v1.2"
-from long_scan import info, read_masks, save
+from long_scan import VERSION, info, read_masks, save
 from long_mux import verify_part, finalize, _validate
 from progress_ui import progress, progress_enabled
 from gpu_stats import GpuStats
@@ -305,7 +305,7 @@ def render_totals(rows):
     return counts
 
 
-PHASE_LABELS = {"scan": "Scan", "render": "Restore", "recheck": "Recheck"}
+PHASE_LABELS = {"join": "Join input", "scan": "Scan", "render": "Restore", "recheck": "Recheck"}
 
 
 def track_phase(phase, work, meta, options, tasks, fn, completed):
@@ -455,7 +455,8 @@ def watch(work):
                 if bar is not None and (phase != previous["phase"] or count < bar.n or total != bar.total):
                     # A fast job can advance to the next phase between two polls.
                     # Only mark a bar complete when that transition proves success.
-                    finished = {"scan": ("scanned", "render", "mux", "split", "recheck", "complete"),
+                    finished = {"join": ("scan", "scanned", "render", "mux", "split", "recheck", "complete"),
+                                "scan": ("scanned", "render", "mux", "split", "recheck", "complete"),
                                 "render": ("mux", "split", "recheck", "complete"),
                                 "recheck": ("complete",)}
                     if phase in finished[previous["phase"]]:
@@ -465,8 +466,8 @@ def watch(work):
                     bar = None
                 if phase in PHASE_LABELS and progress_enabled():
                     if bar is None:
-                        bar = progress(PHASE_LABELS[phase], total,
-                                       initial=count, unit="frame" if frames else "seg")
+                        unit = "part" if phase == "join" else ("frame" if frames else "seg")
+                        bar = progress(PHASE_LABELS[phase], total, initial=count, unit=unit)
                     detail = f"seg={data['completed']}/{data['segments']}"
                     for key in ("blended_regions", "planned_regions", "region_hits"):
                         if key in data:
@@ -583,8 +584,12 @@ def run(args):
         (work/"pause").touch()
         print("Requested pause after the current batch.")
         return
-    if src==target.resolve() or not src.is_file():
-        raise ValueError("Use an existing source distinct from the output.")
+    directory = src.is_dir()
+    expected = getattr(args, "expected_parts", None)
+    if not directory and expected is not None:
+        raise ValueError("--expected-parts requires a directory input")
+    if src==target.resolve() or not (directory or src.is_file()):
+        raise ValueError("Use a source file or directory distinct from the output.")
     work.mkdir(parents=True,exist_ok=True)
     with (work/"lock").open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -592,11 +597,44 @@ def run(args):
         signal.signal(signal.SIGINT,lambda *_:(work/"pause").touch())
         for p in (work/"scan",work/"done",work/"parts",work/"tmp",target.parent):
             p.mkdir(exist_ok=True,parents=True)
-        meta=dict(probe(src),sha256=sha(src),seconds=args.seconds,min_side=args.ltx_min_size/100,
-                  detector=args.detector, rf_tiles=args.detector=="rf" and args.rf_tiles)
         manifest=work/"source.json"
-        if manifest.exists() and load(manifest)!=meta:
-            raise ValueError(f"Input, scan version or settings changed. Use a new --job-name (e.g. {name}-v2).")
+        prior=load(manifest) if manifest.exists() else None
+        scan_settings=dict(seconds=args.seconds,min_side=args.ltx_min_size/100,
+                           detector=args.detector, rf_tiles=args.detector=="rf" and args.rf_tiles)
+        mismatch=f"Input, scan version or settings changed. Use a new --job-name (e.g. {name}-v2)."
+        if prior and (prior.get("version") != VERSION or directory != ("input_parts" in prior) or
+                      any(prior.get(k) != v for k,v in scan_settings.items())):
+            raise ValueError(mismatch)
+        published = work/"publishing.json"
+        if target.exists() and not published.is_file():
+            raise FileExistsError("Output exists, refusing to overwrite.")
+        reuse = directory and target.exists() and load(published).get("sha256")
+        if reuse:
+            # After a verified split, rechecking the MP4 or repairing missing
+            # downloads needs no second copy of the complete source.
+            from input_parts import check_inputs
+            rows, joined = check_inputs(src, work, expected)
+            if (not prior or not joined or joined["sha256"] != prior["sha256"]
+                    or len(rows) != prior["input_parts"] or sha(target) != reuse):
+                raise ValueError("Published job changed. Use a new --job-name.")
+            meta = prior
+        elif directory:
+            from input_parts import prepare
+
+            # The scheduler, decoder, tracker and muxer all see one source.
+            # Numbered upload boundaries never initiate new model processes.
+            log(work,"index",0,expected or 0)
+            src = prepare(src, work, expected, notify=lambda i,n: log(work,"join",i,n))
+            joined = load(work/"input-parts.json")
+            meta = dict(probe(src), sha256=joined["sha256"], input_parts=len(joined["files"]), **scan_settings)
+            if meta["frames"] != joined["frames"]:
+                raise RuntimeError("Joined source has an unexpected frame count")
+            if (work/"pause").exists():
+                raise SystemExit("Paused after joining input. Repeat the command to resume.")
+        else:
+            meta = dict(probe(src),sha256=sha(src),**scan_settings)
+        if prior is not None and prior!=meta:
+            raise ValueError(mismatch)
         save(manifest,meta)
         opts=vars(args).copy()
         if opts["scheduler"] == "auto":
@@ -619,12 +657,10 @@ def run(args):
                 raise RuntimeError("No eligible regions found. No output was generated.")
             save(cfg,settings)
             render(src,work,meta,opts,rows,target)
-        elif not (work/"publishing.json").is_file():
-            raise FileExistsError("Output exists, refusing to overwrite.")
         elif args.action=="scan":
             print(json.dumps(load(work/"plan.json")["totals"]))
             return
-        else:
+        elif not reuse:
             _validate(src,target,meta["fps"],meta["frames"],meta["width"],meta["height"])
         plan=load(work/"plan.json")
         for row in plan["parts"]:
@@ -636,6 +672,10 @@ def run(args):
         split=load(manifest)
         print(target,manifest,sep="\n",flush=True)
         counts = load(work/"regions.json")["totals"]
+        if directory:
+            save(published, dict(target=target.name, sha256=split["source_sha256"]))
+            (work/"input.mp4").unlink(missing_ok=True)
+            counts["input_parts"] = meta["input_parts"]
         if args.recheck:
             checked = recheck(target, work, meta, opts, split["source_sha256"])
             counts.update({k:checked[k] for k in ("residual_frames","continuous_frames","interval_count")})
@@ -647,7 +687,8 @@ if __name__=="__main__":
     os.umask(0o077)
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("action",choices=["run","scan","render","pause","status"])
-    p.add_argument("input",type=Path)
+    p.add_argument("input",type=Path,help="One MP4 or a directory of contiguous part-0001.mp4, part-0002.mp4, ...")
+    p.add_argument("--expected-parts",type=int,help="Require this many numbered inputs before starting a directory job.")
     p.add_argument("--job-name",help="Override the work and output stem to keep prior jobs separate.")
     p.add_argument("--gpus",type=int,default=8,help="Number of visible GPUs, one worker per GPU")
     p.add_argument("--scheduler",choices=["auto","window","segment"],default="auto",
@@ -672,6 +713,8 @@ if __name__=="__main__":
                    help="tqdm on stderr (default: LTEST_PROGRESS or auto for a terminal)")
     p.add_argument("--watch",action="store_true",help="Follow a background job with status --watch")
     a=p.parse_args()
+    if a.expected_parts is not None and a.expected_parts < 1:
+        p.error("--expected-parts must be positive")
     if a.scheduler=="window" and (a.ltx_min_size or a.precision!="bf16"):
         p.error("--scheduler window requires --precision bf16 --ltx-min-size 0")
     if not (1<=a.batch_size<=8 and 1<=a.encoders<=32 and a.window_cache_gib>=1):

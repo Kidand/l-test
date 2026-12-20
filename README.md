@@ -40,6 +40,25 @@ CUDA_VISIBLE_DEVICES=0 .venv/bin/python scripts/check_model.py --batch-size 2 --
 
 ## 3. 放入视频并启动
 
+### 把同一视频的 27 个上传分片作为一个任务
+
+把 `part-0001.mp4` 至 `part-0027.mp4` 放在仓库的 `input/` 目录中。原始切片清单 `manifest.json` 和 `SHA256SUMS` 可一起放入，检测到后会自动核对。不要同时运行逐文件循环。下面的命令从仓库根目录启动一个任务，输出主干为 `full-v2`。
+
+```bash
+nohup .venv/bin/python -u bin/h100.py run input/ --expected-parts 27 --job-name full-v2 \
+  --gpus 8 --precision bf16 --scheduler window --batch-size 2 --encoders 4 --part-mb 100 \
+  >> work/full-v2.log 2>&1 &
+.venv/bin/python bin/h100.py status input/ --job-name full-v2 --watch
+```
+
+- 目录模式按编号顺序读取从 0001 开始的连续分片。缺号、重复、文件校验失败或音视频时间轴异常都会阻止启动。若清单缺失，使用 `--expected-parts` 可发现尾部漏传。可按实际数量调整该参数。
+- 分片应来自同一视频，视频参数一致，每片从零时间戳的关键帧开始。支持整数恒定帧率的 HEVC 或 H.264 和可选的连续 AAC 包。各自重新编码、各带编码器延迟的独立视频可能无法合并。
+- 程序无转码地拼接压缩数据包，按帧数和音频采样数分别接续时间戳，并核验包内容和顺序。全片共用一份扫描计划和一组常驻推理进程。每张参与推理的卡在本轮修复阶段只加载一次 LTX。窗口可以跨上传分片，常规的 30 秒分段和切场逻辑照常生效。
+- 为 `work/full-v2/input.mp4` 额外预留约等于全部输入之和的空间。暂停时保留已校验的临时合并文件，完整成片及下载分片校验成功后自动清理。上传原件保留。用 `pause input/ --job-name full-v2` 暂停，重启时重复相同的运行命令。
+- 完整成片为 `output/full-v2.mp4`。下载目录只有一份 `output/full-v2-parts/`，按整片时间从 `part-0001.mp4` 连续编号，附 `manifest.json`。每份约 100 MB，数量由成片码率和关键帧决定。复检使用整片时间轴，结果见 `work/full-v2/residuals.csv`。
+
+### 单个视频文件
+
 将视频直接传到服务器的 `l-test/input/test.mp4`。也可以用其他文件名，不同任务使用不同的文件名主干。当前长片入口支持从 0 开始的整数恒定帧率、无旋转的 8 位限幅 yuv420p 单视频流，可带一条 AAC 音轨。支持无声视频。字幕和额外数据轨不包含在输出内。
 
 以下命令从仓库根目录执行。H100 入口将 RF-DETR 的普通马赛克与人脸马赛克候选统一送入跟踪和修复，不再按人脸标签排除整条轨迹。模型生成的细节可能失真，不能用于确认真实身份。无需 torchrun，也无需手动切成 8 份。
