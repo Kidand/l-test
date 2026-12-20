@@ -142,13 +142,29 @@ class FfmpegFrameStore(SharedFrameStore):
                 self.n = self._head
                 self._cv.notify_all()
 
+    def iter_ordered(self):
+        """Yield owned frame views when cached LTX windows replace random input access."""
+        if self._end is None or self.stride != 1 or self.scale_to is not None:
+            raise ValueError("Ordered replay requires an unscaled CFR segment")
+        for batch in self._batches():
+            # _batches allocates a fresh array on every iteration. The tensor
+            # retains its owner until the ordered writer has consumed it.
+            for frame in torch.from_numpy(batch):
+                self.decoded += 1
+                yield frame
+
 
 def encoder_args(codec: str, qp: int, max_bitrate: int | None) -> list[str]:
     hevc = codec == "hevc"
     if hevc and "LTEST_CRF" in os.environ:
+        # Adjust row-level parallelism only. Keep the frame lookahead,
+        # inter-frame coding and CRF identical on every encoder.
+        pools = int(os.environ.get("LTEST_X265_POOLS", "2"))
+        if not 1 <= pools <= 16:
+            raise ValueError("LTEST_X265_POOLS must be in 1..16")
         return ["-c:v", "libx265", "-preset", "fast", "-crf", os.environ["LTEST_CRF"],
                 "-threads", "2", "-x265-params",
-                "bframes=0:open-gop=0:repeat-headers=1:pools=2:frame-threads=2:log-level=error"]
+                f"bframes=0:open-gop=0:repeat-headers=1:pools={pools}:frame-threads=2:log-level=error"]
     if sys.platform == "darwin":
         vt = ["-c:v", "hevc_videotoolbox"] if hevc else ["-c:v", "h264_videotoolbox", "-profile:v", "high"]
         if not hevc:

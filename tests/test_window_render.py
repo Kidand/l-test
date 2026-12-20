@@ -113,6 +113,8 @@ class WindowRenderTest(unittest.TestCase):
             job = "whole" if directory else "fresh"
             args = SimpleNamespace(action="run", input=src, job_name=job, seconds=1, gpus=1,
                                    scheduler="auto", batch_size=2, encoders=1, window_cache_gib=1,
+                                   window_cache_dir=root/"fast" if directory else None,
+                                   input_workers=2, prefetch=3, replay_threads=2, x265_pools=4,
                                    detector="rf", rf_tiles=True, recheck=True, precision="bf16",
                                    ltx_min_size=0, compile=False, crf=16, part_mb=.01 if directory else 100,
                                    expected_parts=3 if directory else None)
@@ -152,10 +154,18 @@ class WindowRenderTest(unittest.TestCase):
                 self.assertEqual((plan["ltx"], plan["multi_region_frames"], plan["ltx_regions"]), (24,24,48))
                 counts = h100.load(work/"regions.json")["totals"]
                 self.assertEqual((counts["planned_regions"], counts["blended_regions"]), (48,48))
+                perf = h100.load(work/"render-timing.json")
+                self.assertEqual(perf["external_cache"], directory)
+                self.assertEqual(perf["decoder_starts"], 4)
+                self.assertEqual(perf["encoding_segments"], 0)
+                self.assertEqual(perf["cache_reserved_gib"], 0)
+                for segment in h100.load(work/"regions.json")["parts"]:
+                    self.assertEqual(segment["replay_timing"]["replay_threads"], 2)
                 self.assertEqual(h100.load(work/"residuals.json")["totals"]["region_hits"], 48)
                 self.assertEqual(h100.load(work/"status.json")["phase"], "complete")
                 pool.assert_called_once()
                 if directory:
+                    self.assertFalse(list((root/"fast").iterdir()))
                     self.assertEqual(plan["windows"], 4)
                     gpu = h100.load(work/"gpu-render.json")["cards"]["0"]
                     self.assertEqual(gpu["by_kind"]["load"]["tasks"], 1)

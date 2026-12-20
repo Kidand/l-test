@@ -65,6 +65,70 @@ class GPUStatsTests(unittest.TestCase):
         self.assertIn("s/win", report)
         self.assertIn("2.3", report)
 
+    def test_span_excludes_warmup_and_tail_but_includes_idle_and_late_reports(self):
+        with patch.object(gpu_stats.time, "monotonic", return_value=100) as clock:
+            monitor = gpu_stats.GpuStats(["0", "1"], self.path, "render", report=False)
+            # All reports, including the ordinal-to-UUID binding, arrive after sampling.
+            for second, util in ((2,10), (4,100), (6,None), (7,0), (8,80), (12,5)):
+                clock.return_value = 100+second
+                with patch.object(gpu_stats, "_query", return_value={
+                        "0": ("gpu-a", 15, 0, 0), "2": ("gpu-b", util, 0, 0)}):
+                    monitor._sample()
+            monitor.bind("0", "b")
+            monitor.record("0", kind="ltx", started_at=107, seconds=1, windows=1, batches=1)
+            monitor.record("0", kind="ltx", started_at=104, seconds=2, windows=1, batches=1)
+            monitor.record("0", kind="prepare", seconds=3)
+            monitor.record("0", kind="prepare_wait", seconds=0.25)
+            monitor.record("0", kind="queue_wait", seconds=0.75)
+            row = monitor.summary()["cards"]["0"]
+            self.assertEqual(row["util_avg_pct"], 39)
+            self.assertEqual(row["samples"], 5)
+            self.assertEqual(row["active_samples"], 3)
+            self.assertEqual(row["active_util_avg_pct"], 60)
+            self.assertEqual(row["active_s"], 4)
+            self.assertEqual(row["first_ltx_s"], 4)
+            self.assertEqual(row["last_ltx_s"], 8)
+            self.assertEqual(row["ltx_duty_pct"], 75)
+            self.assertEqual(row["tail_s"], 4)
+            self.assertEqual(row["prepare_wait_s"], .25)
+            self.assertEqual(row["queue_wait_s"], .75)
+            self.assertEqual(row["by_kind"]["queue_wait"]["task_seconds"], .75)
+            self.assertEqual((row["tasks"], row["task_seconds"]), (3, 6))
+            self.assertIn("Since(s)", gpu_stats.table(monitor.summary()))
+            clock.return_value = 120
+            monitor.__exit__(None, None, None)
+            clock.return_value = 140
+            final = monitor.summary()
+            self.assertEqual(final["cards"]["0"]["tail_s"], 12)
+            self.assertIsNone(final["cards"]["1"]["tail_s"])
+            self.assertIn("Tail(s)", gpu_stats.table(final))
+            self.assertEqual(json.loads(self.path.read_text()), final)
+
+    def test_no_active_sample_and_single_batch(self):
+        with patch.object(gpu_stats.time, "monotonic", return_value=100) as clock:
+            monitor = gpu_stats.GpuStats(["7"], self.path, "render", report=False)
+            with patch.object(gpu_stats, "_query", return_value={"7": ("gpu-a", 50, 0, 0)}):
+                monitor._sample()
+            clock.return_value = 106
+            monitor.record("7", kind="ltx", started_at=105, seconds=.125)
+            row = monitor.summary()["cards"]["7"]
+            self.assertIsNone(row["active_util_avg_pct"])
+            self.assertEqual(row["active_samples"], 0)
+            self.assertEqual(row["ltx_duty_pct"], 100)
+            self.assertEqual(row["tail_s"], .875)
+            self.assertEqual(row["util_avg_pct"], 50)
+            self.assertIn("Active%", gpu_stats.table(monitor.summary()))
+
+    def test_legacy_table_without_active_fields(self):
+        monitor = gpu_stats.GpuStats(["7"], self.path, "render", report=False)
+        snapshot = monitor.summary()
+        for key in ("active_s", "active_samples", "active_util_avg_pct", "ltx_duty_pct",
+                    "queue_wait_s", "prepare_wait_s", "tail_s", "first_ltx_s", "last_ltx_s"):
+            del snapshot["cards"]["7"][key]
+        report = gpu_stats.table(snapshot)
+        self.assertIn("s/win", report)
+        self.assertNotIn("Active%", report)
+
     def test_missing_sampler_preserves_work_and_exception(self):
         err = io.StringIO()
         with patch.object(gpu_stats, "_query", side_effect=FileNotFoundError()), contextlib.redirect_stderr(err):

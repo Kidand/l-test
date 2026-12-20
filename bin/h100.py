@@ -78,6 +78,7 @@ def bind_worker(gpu, settings, counters):
     os.environ.update(LTEST_PROGRESS="off", TQDM_DISABLE="1", HF_HUB_DISABLE_PROGRESS_BARS="1")
     os.environ["CUDA_VISIBLE_DEVICES"] = gpu
     os.environ["LTEST_CRF"] = str(settings["crf"])
+    os.environ["LTEST_X265_POOLS"] = str(settings.get("x265_pools", 2))
     os.environ["KUKKIRI_NATIVE_BF16"] = "1" if settings["precision"] == "bf16" else "0"
     os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
     signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -165,7 +166,7 @@ def plain(src, target, meta, row):
            "-frames:v",str(row["frames"]),"-fps_mode","passthrough","-vf",
            f"format=yuv420p,setparams=colorspace={matrix}:color_primaries=unknown:color_trc=unknown",
            "-c:v","libx265","-preset","fast","-crf",os.environ["LTEST_CRF"],"-threads","2",
-           "-x265-params","bframes=0:open-gop=0:repeat-headers=1:pools=2:frame-threads=2:log-level=error",
+           "-x265-params",f"bframes=0:open-gop=0:repeat-headers=1:pools={os.environ['LTEST_X265_POOLS']}:frame-threads=2:log-level=error",
            "-bf","0","-g",str(4*fps),"-f","hevc",str(target)]
     subprocess.run(cmd,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 
@@ -183,6 +184,7 @@ def render_part(task, window_paths=None):
     try:
         stage = scratch/"part.hevc"
         touched = 0
+        replay = {}
         regions = dict(planned=0, blended=0, empty_alpha=0, missing=0, tracks=[])
         if row["restore"]:
             from kukkiri.remaster import RemasterConfig, _remaster_once
@@ -206,6 +208,7 @@ def render_part(task, window_paths=None):
                 cached_models=(detector,restorer))
             touched = result.frames_touched
             regions = result.region_stats
+            replay = result.replay_timing
             if result.frames!=row["frames"] or touched!=row["restore"]:
                 raise RuntimeError(f"Segment {name}: restored frame count differs from plan.")
             expected = {t["track_id"]: t["planned"] for t in row["tracks"]}
@@ -220,7 +223,7 @@ def render_part(task, window_paths=None):
             raise RuntimeError(f"Segment {name}: invalid HEVC frame count or keyframe.")
         with stage.open("rb") as f:
             os.fsync(f.fileno())
-        record = dict(start=row["start"],frames=row["frames"],restored=touched,region_stats=regions,
+        record = dict(start=row["start"],frames=row["frames"],restored=touched,region_stats=regions,replay_timing=replay,
                       bytes=stage.stat().st_size,
                       sha256=sha(stage),seconds=round(time.monotonic()-start,3))
         stage.replace(part)
@@ -239,6 +242,37 @@ def gpu_ids(options):
     if len(set(ids))!=options["gpus"] or any(not x for x in ids):
         raise ValueError("Not enough unique CUDA_VISIBLE_DEVICES for --gpus")
     return ids
+
+
+def cpu_budget():
+    """Account for cpuset affinity as well as Linux cgroup v1/v2 CPU quotas."""
+    cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    base = Path("/sys/fs/cgroup")
+    try:
+        quota, period = (base/"cpu.max").read_text().split()
+        if quota != "max":
+            cores = min(cores, int(quota)//int(period))
+    except (OSError, ValueError, ZeroDivisionError):
+        for folder in ("cpu", "cpu,cpuacct"):
+            try:
+                quota = int((base/folder/"cpu.cfs_quota_us").read_text())
+                period = int((base/folder/"cpu.cfs_period_us").read_text())
+                if quota > 0:
+                    cores = min(cores, quota//period)
+            except (OSError, ValueError, ZeroDivisionError):
+                pass
+    return max(1, cores)
+
+
+def tune_workers(opts):
+    """Size the independent decode and replay pools. An explicit count wins."""
+    n = cpu_budget()
+    cards = opts["gpus"]
+    if not opts.get("input_workers"):
+        opts["input_workers"] = 2 if n >= 8*cards else 1
+    if not opts.get("encoders"):
+        cost = 4 + opts.get("x265_pools", 2) + opts.get("replay_threads", 2)
+        opts["encoders"] = max(1, min(16, (n-2*cards*opts["input_workers"])//cost))
 
 
 def dispatch(tasks, fn, options, work, record, tick=None):
@@ -317,6 +351,7 @@ def track_phase(phase, work, meta, options, tasks, fn, completed):
     start_time = time.monotonic()
     last_write = start_time
     shown = initial
+    latest = {}
     with progress(PHASE_LABELS[phase], total, initial=initial) as bar:
         def tick(active, committed, window_stats=None):
             nonlocal shown, last_write
@@ -336,8 +371,12 @@ def track_phase(phase, work, meta, options, tasks, fn, completed):
                 field, regions = "residual_frames", "region_hits"
             postfix = f"seg={len(completed)}/{n}, {field}={stats[field]}, regions={stats[regions]}"
             if window_stats:
+                latest.update(window_stats)
                 stats.update(window_stats)
                 postfix += f", win={stats['windows_done']}/{stats['windows_total']}"
+                postfix += f", ready={stats['ready_windows']}, enc={stats['encoding_segments']}"
+                if stats["cache_blocked"]:
+                    postfix += ", cache full"
             bar.set_postfix_str(postfix, refresh=False)
             bar.update(count-shown)
             shown = count
@@ -352,7 +391,17 @@ def track_phase(phase, work, meta, options, tasks, fn, completed):
                 if window_stats and not bar.disable:
                     bar.refresh()
         tick({}, True)
-        dispatch(tasks, fn, options, work, completed.append, tick)
+        try:
+            dispatch(tasks, fn, options, work, completed.append, tick)
+        finally:
+            if latest:
+                settings = ("input_workers","prefetch","encoders","replay_threads","x265_pools","batch_size")
+                save(work/"render-timing.json",dict(**latest,
+                     settings={k:options.get(k) for k in settings},
+                     external_cache=bool(options.get("window_cache_dir")),
+                     elapsed_s=round(time.monotonic()-start_time,3),
+                     committed_segments=len(completed),segments=n,
+                     encoder_process_s=round(sum(t["seconds"] for t in completed),3)))
 
 
 def scan(src, work, meta, opts):
@@ -521,7 +570,8 @@ def render(src, work, meta, options, rows, target):
         raise RuntimeError("Incomplete render")
     counts = render_totals(verified)
     save(work/"regions.json", dict(fps=meta["fps"], totals=counts, parts=[
-        dict(start=r["start"], frames=r["frames"], **r["region_stats"])
+        dict(start=r["start"], frames=r["frames"], seconds=r["seconds"],
+             replay_timing=r.get("replay_timing",{}), **r["region_stats"])
         for r in sorted(verified, key=lambda r: r["start"])]))
     if counts["empty_alpha_regions"]:
         print(f"Warning: {counts['empty_alpha_regions']} empty region masks. See {work/'regions.json'}",
@@ -558,7 +608,7 @@ def run(args):
         if args.watch:
             watch(work)
             return
-        for filename in ("status.json","plan.json","regions.json","residuals.json"):
+        for filename in ("status.json","plan.json","regions.json","residuals.json","render-timing.json"):
             if (work/filename).exists():
                 row=load(work/filename)
                 print(json.dumps(row.get("totals",row)))
@@ -572,11 +622,14 @@ def run(args):
                 for gpu,r in snapshot["cards"].items():
                     ltx = r["by_kind"].get("ltx", {})
                     def value(key):
-                        return "N/A" if r[key] is None else f"{r[key]:.1f}"
+                        return "N/A" if r.get(key) is None else f"{r[key]:.1f}"
                     print(f"  GPU {gpu} util%={value('util_pct')} avg%={value('util_avg_pct')} "
                           f"peak_MiB={value('memory_peak_mib')} task={r['task_seconds']:.1f}s "
                           f"LTX={ltx.get('task_seconds',0):.1f}s windows={r['windows']} "
-                          f"batches={r['batches']} mean_batch={value('mean_batch_size')}")
+                          f"batches={r['batches']} mean_batch={value('mean_batch_size')}"
+                          f" active%={value('active_util_avg_pct')} duty%={value('ltx_duty_pct')}"
+                          f" input_wait={value('prepare_wait_s')}s queue_wait={value('queue_wait_s')}s"
+                          f" since_LTX={value('tail_s')}s")
         return
     if args.action=="pause":
         if not work.is_dir():
@@ -639,6 +692,7 @@ def run(args):
         opts=vars(args).copy()
         if opts["scheduler"] == "auto":
             opts["scheduler"] = "window" if not meta["min_side"] and args.precision=="bf16" else "segment"
+        tune_workers(opts)
         settings=dict(model=MODEL,precision=args.precision,crf=args.crf,compile=args.compile)
         cfg=work/"render.json"
         if args.action!="scan" and cfg.exists() and load(cfg)!=settings:
@@ -694,7 +748,12 @@ if __name__=="__main__":
     p.add_argument("--scheduler",choices=["auto","window","segment"],default="auto",
                    help="Auto uses windows for all-LTX BF16, segments for mixed or INT8 jobs.")
     p.add_argument("--batch-size",type=int,default=2,help="Maximum same-shape windows per GPU batch (1..8)")
-    p.add_argument("--encoders",type=int,default=4,help="Parallel CPU replay and x265 workers")
+    p.add_argument("--encoders",type=int,default=0,help="CPU replay and x265 processes (0 = auto by CPU quota)")
+    p.add_argument("--input-workers",type=int,default=0,help="Concurrent FFmpeg inputs per GPU (0 = auto)")
+    p.add_argument("--prefetch",type=int,default=3,help="Max outstanding batches per GPU including current inference")
+    p.add_argument("--replay-threads",type=int,default=2,help="Concurrent CPU compositors per encoder")
+    p.add_argument("--x265-pools",type=int,default=2,help="x265 worker threads per encoder")
+    p.add_argument("--window-cache-dir",type=Path,help="Optional absolute path to private fast scratch for video and windows")
     p.add_argument("--window-cache-gib",type=int,default=24,help="Limit active lossless LTX window files")
     p.add_argument("--seconds",type=int,default=30)
     p.add_argument("--precision",choices=["bf16","int8"],default="bf16",
@@ -717,8 +776,12 @@ if __name__=="__main__":
         p.error("--expected-parts must be positive")
     if a.scheduler=="window" and (a.ltx_min_size or a.precision!="bf16"):
         p.error("--scheduler window requires --precision bf16 --ltx-min-size 0")
-    if not (1<=a.batch_size<=8 and 1<=a.encoders<=32 and a.window_cache_gib>=1):
-        p.error("Expected --batch-size 1..8, --encoders 1..32 and --window-cache-gib >=1")
+    if not (1<=a.batch_size<=8 and 0<=a.encoders<=32 and a.window_cache_gib>=1):
+        p.error("Expected --batch-size 1..8, --encoders 0..32 and --window-cache-gib >=1")
+    if not (0<=a.input_workers<=8 and 1<=a.prefetch<=8 and 1<=a.replay_threads<=8 and 1<=a.x265_pools<=16):
+        p.error("Expected --input-workers 0..8, --prefetch 1..8, --replay-threads 1..8, --x265-pools 1..16")
+    if a.window_cache_dir is not None and not a.window_cache_dir.is_absolute():
+        p.error("--window-cache-dir must be absolute")
     if a.watch and a.action!="status":
         p.error("--watch requires the status action")
     if a.progress is not None:

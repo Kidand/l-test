@@ -65,12 +65,12 @@ class SpanEmitter:
         return [(e, tr, sp, seam_weights(sp, has_parent, False, self.seam))]
 
 
-def _accumulate_job_gpu(track: Track, sp, wts, cc, restored, scale, acc: dict) -> None:
+def _accumulate_job_gpu(track: Track, sp, wts, cc, restored, scale, acc: dict, *, copy=True) -> None:
     for k, fi in enumerate(sp):
         w = wts.get(fi, 0.0)
         if w <= 0:
             continue
-        canvas = restored[k].clone()
+        canvas = restored[k].clone() if copy else restored[k]
         part = (w, canvas, cc.pads[k], cc.sizes[k], cc.rects[k], (cc.fish[k],) if cc.fish else None, cc.eye, scale)
         acc.setdefault((track.track_id, fi), []).append(part)
 

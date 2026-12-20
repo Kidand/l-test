@@ -97,6 +97,7 @@ class RemasterResult:
     face_tracks: list[tuple[int, int]] = field(default_factory=list)
     patch: str = ""
     region_stats: dict = field(default_factory=dict)
+    replay_timing: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1166,6 +1167,7 @@ def _restore_once(
 
     source = producer = None
     region_stats = RegionStats()
+    replay_timing = {}
     try:
         if detector and detector.trt and not hasattr(detector, "_trt_ctx"):
             detector._trt_init()
@@ -1176,6 +1178,28 @@ def _restore_once(
 
             pstats["n_frames"] = full_frame.restore(frames, ltx, sink)
             touched, source, producer = range(pstats["n_frames"]), None, None
+        elif (part and frame_range and not cfg.vr and not patcher and isinstance(frames, FfmpegFrameStore)
+              and frames.stride == 1 and frames.scale_to is None and getattr(detector, "replay", None) is not None
+              and getattr(restorer, "device", None) == "cpu" and not getattr(restorer, "ltx_min_size", 1)
+              and not getattr(getattr(restorer, "ltx", None), "needs_pixels", True)):
+            # The window scheduler already ran LTX. Cached detector records
+            # alone determine the jobs, so the decoder can stream in order
+            # without buffering an entire look-ahead window of BGR frames.
+            from kukkiri.replay import replay_cpu
+            from kukkiri.streaming import SpanEmitter
+            from kukkiri.tracker import GappedTracker
+            begin = time.perf_counter()
+            source = JobSource(n_frames)
+            batches = queue.SimpleQueue()
+            batches.put([None]*n_frames)
+            batches.put(None)
+            _detect_loop(detector, batches, GappedTracker(max_gap=gap, min_length=min_length),
+                         SpanEmitter(min_length=min_length), source, pstats, cfg.cut_tv)
+            source.close(n_frames)
+            replay_timing["plan_s"] = time.perf_counter()-begin
+            frames.batch = 1
+            with _one_opencv_thread(True):
+                touched = replay_cpu(source, frames, restorer.ltx, sink, region_stats, replay_timing)
         elif getattr(restorer, "make_ltx", None) is not None:
             from kukkiri import staged
 
@@ -1274,7 +1298,10 @@ def _restore_once(
             raise pstats["error"]
         if n_frames and pstats["n_frames"] < n_frames - max(2, round(fps)):
             raise SourceTruncated(pstats["n_frames"], n_frames, fps)
+        before_close = time.perf_counter()
         writer.close()
+        if replay_timing:
+            replay_timing["writer_close_s"] = time.perf_counter()-before_close
         _uncap(capped)
     except BaseException as e:
         logger.error(
@@ -1346,4 +1373,5 @@ def _restore_once(
         face_tracks=faces,
         patch=patch_written,
         region_stats=region_stats.summary(),
+        replay_timing=replay_timing,
     )

@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zlib
 
 import numpy as np
@@ -55,6 +56,31 @@ def tiny_jobs(work, count):
 
 
 class PoolTests(unittest.TestCase):
+    def test_finish_early_segment_before_later_long_windows(self):
+        with tempfile.TemporaryDirectory() as name:
+            ready = Ready()
+            for index in range(5):
+                w = Window(0, 0, 8 if not index else 95, (0,0,32,32))
+                ready.chain(index, [w], Path(name)/str(index))
+            # Once the older pair can be retired, it must not wait for the
+            # entire queue of longer windows to drain.
+            taken = ready.take(2, gpu="0")
+            self.assertIn(0, [task.segment for task in taken + ready.take(2,gpu="1")])
+
+    def test_cpu_sizing_and_manual_override(self):
+        import h100
+        with patch.object(h100, "cpu_budget", return_value=184):
+            opts = dict(gpus=8, x265_pools=4, replay_threads=2)
+            h100.tune_workers(opts)
+            self.assertEqual((opts["input_workers"],opts["encoders"]), (2,15))
+        with patch.object(h100, "cpu_budget", return_value=8):
+            opts = dict(gpus=8, encoders=0, input_workers=0)
+            h100.tune_workers(opts)
+            self.assertEqual((opts["input_workers"],opts["encoders"]), (1,1))
+            opts.update(encoders=3, input_workers=2)
+            h100.tune_workers(opts)
+            self.assertEqual((opts["input_workers"],opts["encoders"]), (2,3))
+
     def test_dependencies_and_shapes(self):
         with tempfile.TemporaryDirectory() as name:
             directory = Path(name)
