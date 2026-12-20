@@ -5,6 +5,8 @@ import json
 import logging
 import os
 import sys
+import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -540,6 +542,29 @@ def pad_len(n: int) -> int:
     return 8 * -(-(n - 1) // 8) + 1
 
 
+def _stack_states(states):
+    """Concatenate complete windows on B, never along the attention token axis."""
+    first = states[0]
+    if len(states) == 1:
+        return first
+
+    def cat(field):
+        values = [getattr(s, field) for s in states]
+        if all(v is None for v in values):
+            return None
+        if any(v is None or v.shape[0] != 1 for v in values):
+            raise ValueError(f"Incompatible Kiyo batch field: {field}")
+        return torch.cat(values, dim=0)
+
+    # Same window/lead layout and fixed strengths imply identical mask value
+    # tables and zero_index. Follow LTX's _repeat_state for compact timesteps.
+    masks = torch.cat([s.denoise_mask.tensor for s in states], dim=0)
+    return replace(first, latent=cat("latent"), clean_latent=cat("clean_latent"),
+                   positions=cat("positions"), attention_mask=cat("attention_mask"),
+                   keyframes_mask=cat("keyframes_mask"),
+                   denoise_mask=first.denoise_mask.with_same_values(masks))
+
+
 class LtxRestorer:
     canvas = 512
 
@@ -638,6 +663,38 @@ class LtxRestorer:
         return self.restore_canvas(cc.crops, lead)
 
     @torch.inference_mode()
+    def restore_batch(self, crops_list, leads_list=None) -> list[np.ndarray]:
+        """Denoise independent, equally shaped windows in one Transformer batch.
+
+        OOM errors propagate so the GPU worker can shrink the batch.
+        """
+        from kukkiri import limits
+
+        count = len(crops_list)
+        if leads_list is None:
+            leads_list = [None] * count
+        if len(leads_list) != count:
+            raise ValueError("A lead entry is required for each window")
+        if not count:
+            return []
+        shape = tuple(crops_list[0].shape)
+        lead_shape = None if leads_list[0] is None else tuple(leads_list[0].shape)
+        if len(shape) != 4 or shape[0] < 1 or shape[-1] != 3:
+            raise ValueError("Expected nonempty THWC windows with 3 channels")
+        if lead_shape is not None and (lead_shape[1:] != shape[1:] or not 0 < lead_shape[0] <= shape[0]):
+            raise ValueError("Lead must match the window's spatial shape and fit its duration")
+        for crops, lead in zip(crops_list, leads_list, strict=True):
+            if tuple(crops.shape) != shape or (None if lead is None else tuple(lead.shape)) != lead_shape:
+                raise ValueError("Batch windows and leads must have identical layouts")
+        if count == 1:
+            return [self.restore_canvas(crops_list[0], leads_list[0])]
+        token = limits.begin()
+        try:
+            return self._restore_group(crops_list, leads_list)
+        finally:
+            limits.end(token)
+
+    @torch.inference_mode()
     def restore_canvas(self, crops, lead=None) -> np.ndarray:
         from kukkiri import limits
 
@@ -658,7 +715,9 @@ class LtxRestorer:
         torch.cuda.current_stream(self.device).synchronize()
 
     def _restore_canvas(self, crops, lead=None) -> np.ndarray:
-        from ltx_core.components.diffusion_steps import EulerDiffusionStep
+        return self._restore_group([crops], [lead])[0]
+
+    def _prepare_window(self, crops, lead):
         from ltx_core.components.noisers import GaussianNoiser
         from ltx_core.components.patchifiers import VideoLatentPatchifier
         from ltx_core.conditioning.types.latent_cond import VideoConditionByLatentIndex
@@ -666,16 +725,9 @@ class LtxRestorer:
         from ltx_core.tools import VideoLatentTools
         from ltx_core.types import SpatioTemporalScaleFactors, VideoLatentShape, VideoPixelShape
         from ltx_pipelines.utils.blocks.diffusion_stage import _build_state
-        from ltx_pipelines.utils.denoisers import SimpleDenoiser
         from ltx_pipelines.utils.helpers import create_initial_video_latent
-        from ltx_pipelines.utils.samplers import _step_state
         from ltx_pipelines.utils.types import ModalitySpec
 
-        import time
-
-        from kukkiri import health
-
-        t0 = time.time()
         x = crops if isinstance(crops, torch.Tensor) else torch.from_numpy(np.ascontiguousarray(crops))
         x = x.to(self.device).flip(-1)
         n, h, w = x.shape[:3]
@@ -707,17 +759,36 @@ class LtxRestorer:
         tools = VideoLatentTools(
             VideoLatentPatchifier(patch_size=1), VideoLatentShape.from_torch_shape(latent.shape), FPS, scale_factors=sf
         )
+        # A generator per item preserves the single-window random stream through
+        # VAE decode, regardless of batch position, device assignment or retry.
         g = torch.Generator(device=self.device).manual_seed(SEED)
         state = _build_state(spec, tools, GaussianNoiser(generator=g), self.dtype, self.device)
+        return state, tools, tiles, g
+
+    def _denoise(self, state, count):
+        from ltx_core.components.diffusion_steps import EulerDiffusionStep
+        from ltx_pipelines.utils.denoisers import SimpleDenoiser
+        from ltx_pipelines.utils.samplers import _step_state
+
+        context = self.context
+        if count > 1:
+            if context.shape[0] != 1:
+                raise ValueError("Expected one shared Kiyo prompt")
+            context = torch.cat([context] * count, dim=0)
         sigmas = torch.tensor(SIGMAS)
+        device_sigmas = sigmas.to(self.device)
         for i in range(len(SIGMAS) - 1):
-            res, _ = SimpleDenoiser()(self.model, state, None, sigmas.to(self.device), i, self.context, None)
+            # SimpleDenoiser expands the scalar schedule entry to (B,) internally.
+            res, _ = SimpleDenoiser()(self.model, state, None, device_sigmas, i, context, None)
             state = _step_state(state, res.denoised, EulerDiffusionStep(), sigmas, i)
+        return state.latent
+
+    def _decode_window(self, state, tools, tiles, g, n):
         out = tools.unpatchify(tools.clear_conditioning(state)).latent
         if not torch.isfinite(out).all():
             raise RuntimeError("kiyo-ltx produced invalid values (NaN): please report this with the log")
         if self.resident_blocks is not None:
-            del state, res, spec
+            del state
             self._drain()
             torch.cuda.empty_cache()
         frames = torch.cat(list(self.decoder.decode_video(out.to(self.vae_dtype), tiles, g)))
@@ -729,6 +800,23 @@ class LtxRestorer:
         if self.resident_blocks is not None:
             del frames
             torch.cuda.empty_cache()
-        if not getattr(self, "_warming", False):
-            health.ltx_seconds.append(time.time() - t0)
         return out
+
+    def _restore_group(self, windows, leads):
+        from kukkiri import health
+
+        start = time.perf_counter()
+        # Keep VAE inference per sample to bound peak activation memory. The two
+        # expensive DiT passes each see the full batch, with separate token streams.
+        prepared = [self._prepare_window(x, lead) for x, lead in zip(windows, leads, strict=True)]
+        latent = self._denoise(_stack_states([p[0] for p in prepared]), len(prepared))
+        if latent.shape[0] != len(prepared):
+            raise RuntimeError("LTX returned an unexpected batch size")
+        outputs = []
+        for i, (state, tools, tiles, generator) in enumerate(prepared):
+            item = replace(state, latent=latent[i:i + 1])
+            outputs.append(self._decode_window(item, tools, tiles, generator, len(windows[i])))
+        if not getattr(self, "_warming", False):
+            # Health logging expects amortized seconds per clip.
+            health.ltx_seconds.extend([(time.perf_counter() - start) / len(outputs)] * len(outputs))
+        return outputs

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Segment-level scheduling: one independent process per physical GPU."""
+"""Multi-GPU scanning, dependency-aware LTX batching and resumable encoding."""
 from __future__ import annotations
 
 import argparse
@@ -32,6 +32,7 @@ MODEL = "ltx-v1.2"
 from long_scan import info, read_masks, save
 from long_mux import verify_part, finalize, _validate
 from progress_ui import progress, progress_enabled
+from gpu_stats import GpuStats
 
 
 def load(path):
@@ -68,10 +69,13 @@ def probe(path):
 
 
 def init_worker(ids, settings, counters):
+    bind_worker(ids.get(timeout=60), settings, counters)
+
+
+def bind_worker(gpu, settings, counters):
     global worker
     # Only the parent process writes progress, even with --progress on.
     os.environ.update(LTEST_PROGRESS="off", TQDM_DISABLE="1", HF_HUB_DISABLE_PROGRESS_BARS="1")
-    gpu = ids.get(timeout=60)
     os.environ["CUDA_VISIBLE_DEVICES"] = gpu
     os.environ["LTEST_CRF"] = str(settings["crf"])
     os.environ["KUKKIRI_NATIVE_BF16"] = "1" if settings["precision"] == "bf16" else "0"
@@ -82,7 +86,13 @@ def init_worker(ids, settings, counters):
 
 def _do_task(index, fn, task):
     worker.index = index
-    return fn(task)
+    started = time.monotonic()
+    result = fn(task)
+    device_id = None
+    torch = sys.modules.get("torch")
+    if torch is not None and torch.cuda.is_initialized():
+        device_id = getattr(torch.cuda.get_device_properties(0),"uuid",None)
+    return result, worker.gpu, str(device_id) if device_id else None, time.monotonic()-started
 
 
 def _report_frames(done):
@@ -134,7 +144,7 @@ def plain(src, target, meta, row):
     subprocess.run(cmd,check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 
 
-def render_part(task):
+def render_part(task, window_paths=None):
     src,meta,work,row = task
     name = f"{row['start']:09d}"
     part = work/"parts"/(name+".hevc")
@@ -153,7 +163,16 @@ def render_part(task):
             cfg = RemasterConfig(ltx=ltx,version=MODEL,ltx_min_size=meta["min_side"],
                 max_fps=0,codec="hevc",batch=1,grid_detector=worker.settings["detector"]=="grid")
             detector = SimpleNamespace(replay=read_masks(work/"scan",row,meta),trt=False)
-            restorer = models(ltx,meta)
+            if window_paths is None:
+                restorer = models(ltx,meta)
+            else:
+                # Only all-LTX jobs use this CPU path. Preserve the original
+                # tracking, temporal blending, color matching and mask feather.
+                from window_plan import ReplayLtx
+                if meta["min_side"] or not ltx:
+                    raise ValueError("Window replay requires all-LTX routing")
+                restorer = SimpleNamespace(device="cpu",warm=lambda _:None,
+                    ltx_min_size=0.0,ltx=ReplayLtx(window_paths))
             result = _remaster_once(src,stage,WEIGHTS/MODEL,config=cfg,scratch=scratch,
                 progress=lambda event: _report_frames(event.frames_done),
                 frame_range=(row["start"],row["end"]),part=True,input_matrix=meta["matrix"],
@@ -177,16 +196,31 @@ def render_part(task):
         shutil.rmtree(scratch,ignore_errors=True)
 
 
-def dispatch(tasks, fn, options, work, record, tick=None):
-    """Bind each spawned process before importing CUDA, then assign the next free segment."""
-    if not tasks:
-        return
+def gpu_ids(options):
     ids = os.environ.get("CUDA_VISIBLE_DEVICES","").split(",")
     if ids == [""]:
         ids = list(map(str,range(options["gpus"])))
     ids = [x.strip() for x in ids[:options["gpus"]]]
     if len(set(ids))!=options["gpus"] or any(not x for x in ids):
         raise ValueError("Not enough unique CUDA_VISIBLE_DEVICES for --gpus")
+    return ids
+
+
+def dispatch(tasks, fn, options, work, record, tick=None):
+    """Bind spawned workers before importing CUDA. Dispatch windows or whole segments."""
+    if not tasks:
+        return
+    ids = gpu_ids(options)
+    phase = "scan" if fn is scan_part else "render"
+    with GpuStats(ids,work/f"gpu-{phase}.json",phase) as stats:
+        if (phase == "render" and options.get("scheduler") == "window"
+                and any(t[3]["ltx"] for t in tasks)):
+            from window_pool import schedule
+            return schedule(tasks,options,work,record,tick,ids,stats)
+        _dispatch_segments(tasks,fn,options,work,record,tick,ids,stats,phase)
+
+
+def _dispatch_segments(tasks,fn,options,work,record,tick,ids,stats,phase):
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     for gpu in ids:
@@ -207,8 +241,13 @@ def dispatch(tasks, fn, options, work, record, tick=None):
                 break
             done,_ = futures.wait(pending,timeout=0.5,return_when=futures.FIRST_COMPLETED)
             for future in done:
-                del pending[future]
-                record(future.result())
+                index = pending.pop(future)
+                result,gpu,uuid,seconds = future.result()
+                windows = tasks[index][3]["windows"] if phase=="render" else 0
+                stats.record(gpu,uuid=uuid,kind=phase,seconds=seconds,segments=1,
+                             windows=windows,frames=result["frames"],batches=windows,
+                             batch_size=1 if windows else 0)
+                record(result)
             if tick:
                 tick({i:counters[i] for i in pending.values()}, bool(done))
     q.close()
@@ -232,7 +271,7 @@ def track_phase(phase, work, meta, options, tasks, fn, completed):
     last_write = start_time
     shown = initial
     with progress("Scan" if scanning else "Restore", total, initial=initial) as bar:
-        def tick(active, committed):
+        def tick(active, committed, window_stats=None):
             nonlocal shown, last_write
             saved = sum(row["frames"] for row in completed)
             # Keep the last frame pending until the segment is verified and saved.
@@ -242,7 +281,11 @@ def track_phase(phase, work, meta, options, tasks, fn, completed):
             stats = (totals(completed) if scanning else
                      {"restored":sum(row["restored"] for row in completed)})
             field = "ltx" if scanning else "restored"
-            bar.set_postfix_str(f"seg={len(completed)}/{n}, {field}={stats[field]}", refresh=False)
+            postfix = f"seg={len(completed)}/{n}, {field}={stats[field]}"
+            if window_stats:
+                stats.update(window_stats)
+                postfix += f", win={stats['windows_done']}/{stats['windows_total']}"
+            bar.set_postfix_str(postfix, refresh=False)
             bar.update(count-shown)
             shown = count
             if committed or now-last_write >= 2:
@@ -253,6 +296,8 @@ def track_phase(phase, work, meta, options, tasks, fn, completed):
                     frames_done=count, total_frames=total, percent=percent,
                     fps=round(fps,2), eta_s=eta, **stats)
                 last_write = now
+                if window_stats and not bar.disable:
+                    bar.refresh()
         tick({}, True)
         dispatch(tasks, fn, options, work, completed.append, tick)
 
@@ -331,6 +376,8 @@ def watch(work):
                         bar = progress("Scan" if phase=="scan" else "Restore", total,
                                        initial=count, unit="frame" if frames else "seg")
                     detail = f"seg={data['completed']}/{data['segments']}"
+                    if "windows_total" in data:
+                        detail += f", win={data['windows_done']}/{data['windows_total']}"
                     if data.get("fps"):
                         detail += f", avg={data['fps']:.2f} fps"
                     if data.get("eta_s") is not None:
@@ -364,6 +411,10 @@ def render(src, work, meta, options, rows, target):
                 raise RuntimeError(f"Corrupt checkpoint: {name}. Use a new job directory.")
             verified.append(data)
             (work/"scan"/(name+".masks")).unlink(missing_ok=True)
+            # Resume after a crash between committing the receipt and cleanup.
+            stale = work/"windows"/name
+            if stale.is_dir() and not stale.is_symlink():
+                shutil.rmtree(stale)
         else:
             tasks.append((src,meta,work,row))
     # Long LTX tracks first. A persistent process reuses the model on each card.
@@ -408,6 +459,19 @@ def run(args):
                 print(json.dumps(row.get("totals",row)))
         if (work/"pause").exists():
             print("Pause requested")
+        for phase in ("scan","render"):
+            path=work/f"gpu-{phase}.json"
+            if path.exists():
+                snapshot=load(path)
+                print(f"{phase} GPU statistics ({snapshot['state']}, {snapshot['elapsed_s']:.1f}s):")
+                for gpu,r in snapshot["cards"].items():
+                    ltx = r["by_kind"].get("ltx", {})
+                    def value(key):
+                        return "N/A" if r[key] is None else f"{r[key]:.1f}"
+                    print(f"  GPU {gpu} util%={value('util_pct')} avg%={value('util_avg_pct')} "
+                          f"peak_MiB={value('memory_peak_mib')} task={r['task_seconds']:.1f}s "
+                          f"LTX={ltx.get('task_seconds',0):.1f}s windows={r['windows']} "
+                          f"batches={r['batches']} mean_batch={value('mean_batch_size')}")
         return
     if args.action=="pause":
         if not work.is_dir():
@@ -431,6 +495,8 @@ def run(args):
             raise ValueError("Input or scan settings changed. Use another input filename.")
         save(manifest,meta)
         opts=vars(args).copy()
+        if opts["scheduler"] == "auto":
+            opts["scheduler"] = "window" if not meta["min_side"] and args.precision=="bf16" else "segment"
         if not target.exists():
             preflight(args)
             if args.action=="render":
@@ -470,6 +536,11 @@ if __name__=="__main__":
     p.add_argument("action",choices=["run","scan","render","pause","status"])
     p.add_argument("input",type=Path)
     p.add_argument("--gpus",type=int,default=8,help="Number of visible GPUs, one worker per GPU")
+    p.add_argument("--scheduler",choices=["auto","window","segment"],default="auto",
+                   help="Auto uses windows for all-LTX BF16, segments for mixed or INT8 jobs.")
+    p.add_argument("--batch-size",type=int,default=2,help="Maximum same-shape windows per GPU batch (1..8)")
+    p.add_argument("--encoders",type=int,default=4,help="Parallel CPU replay and x265 workers")
+    p.add_argument("--window-cache-gib",type=int,default=24,help="Limit active lossless LTX window files")
     p.add_argument("--seconds",type=int,default=30)
     p.add_argument("--precision",choices=["bf16","int8"],default="bf16",
                    help="bf16: native non-distilled LTX-2.5 Dev. int8: original Kiyo checkpoint.")
@@ -483,6 +554,10 @@ if __name__=="__main__":
                    help="tqdm on stderr (default: LTEST_PROGRESS or auto for a terminal)")
     p.add_argument("--watch",action="store_true",help="Follow a background job with status --watch")
     a=p.parse_args()
+    if a.scheduler=="window" and (a.ltx_min_size or a.precision!="bf16"):
+        p.error("--scheduler window requires --precision bf16 --ltx-min-size 0")
+    if not (1<=a.batch_size<=8 and 1<=a.encoders<=32 and a.window_cache_gib>=1):
+        p.error("Expected --batch-size 1..8, --encoders 1..32 and --window-cache-gib >=1")
     if a.watch and a.action!="status":
         p.error("--watch requires the status action")
     if a.progress is not None:

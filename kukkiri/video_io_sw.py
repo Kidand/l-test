@@ -189,8 +189,11 @@ class FfmpegVideoWriter:
             self._p.stdin.close()
         except OSError:
             pass
-        if self._p.wait() != 0:
-            raise FFmpegError(self._errors())
+        try:
+            if self._p.wait() != 0:
+                raise FFmpegError(self._errors())
+        finally:
+            self._err.close()
 
     def _errors(self) -> str:
         rc = self._p.wait()
@@ -200,3 +203,4 @@ class FfmpegVideoWriter:
     def abort(self) -> None:
         self._p.kill()
         self._p.wait()
+        self._err.close()

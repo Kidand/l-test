@@ -1,6 +1,6 @@
 # l-test · Kukkiri 多卡视频修复
 
-适用于一台 Linux 服务器上的多张 NVIDIA GPU。默认配置为 8 张 H100、LTX-2.5 22B Dev 原生 BF16、Kiyo v1.2 修复 LoRA 和 RF-DETR v2。先逐帧扫描并输出统计，再按工作量调度修复。程序保留完整视频，同时导出 **约 100 MB 一份、可独立播放的 MP4**。
+适用于一台 Linux 服务器上的多张 NVIDIA GPU。默认配置为 8 张 H100、LTX-2.5 22B Dev 原生 BF16、Kiyo v1.2 修复 LoRA 和 RF-DETR v2。先逐帧扫描，再将就绪窗口分给空闲的卡。单卡默认最多同时对两个窗口做 Transformer 推理。程序保留完整视频，同时导出 **约 100 MB 一份、可独立播放的 MP4**。
 
 该仓库公开可见。把有权处理的素材直接传到自己的服务器，视频、权重、访问令牌和检测结果都不要提交到 Git。
 
@@ -29,12 +29,14 @@ bash scripts/setup.sh
 ```bash
 .venv/bin/hf auth login
 bash scripts/download-models.sh
-CUDA_VISIBLE_DEVICES=0 .venv/bin/python scripts/check_model.py
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python scripts/check_model.py --batch-size 2 --frames 96
 ```
 
 默认下载约 42.02 GB 的官方非蒸馏 Dev BF16 Transformer，以及约 16.45 GB 的 Kiyo v1.2 配套文件，包含架构元数据、VAE、LoRA、提示向量及检测器。下载完成会校验 SHA-256。再次运行可续传或复验。已有官方 Dev 文件可先执行 `.venv/bin/python scripts/fetch_bf16.py --local /path/to/ltx-2.5-22b-dev-transformer-bf16.safetensors`。若需自定义权重盘，登录后在所有步骤前设置同一 `KUKKIRI_WEIGHTS_ROOT`。
 
 **模型兼容性**：原版 Kiyo v1.2 使用蒸馏 INT8 底模。本项目的 BF16 组合是实验性移植。它从配套文件读取视频结构，从官方 Dev 文件严格匹配视频分支的浮点张量，再合并 Kiyo LoRA。未使用的音频分支无需加载，原音轨直接复制。保留 Kiyo 两步修复配置，关闭可选低精度内核。该组合不会静默回退到量化权重，实际画质需自行评估。脚本仅在自检时生成合成张量，测试检测器、真实模型前向和输出形状，不读取用户视频。
+
+自检会用合成输入比较首窗和续窗的单窗、批量输出，报告耗时、MAE、最大误差、PSNR。默认省略 `--frames` 时只测 17 帧。96 帧更接近生产负载。MAE 超过 2 个灰度级或 PSNR 低于 35 dB 时自检返回失败，建议先用 `--batch-size 1`。这是差异告警，不能保证任意素材的感知质量或逐像素一致。真实 BF16 推理、显存及吞吐请在目标 GPU 上验证。
 
 ## 3. 放入视频并启动
 
@@ -43,7 +45,8 @@ CUDA_VISIBLE_DEVICES=0 .venv/bin/python scripts/check_model.py
 以下命令从仓库根目录执行。默认用所有符合条件的区域跑 LTX，原版检测器标记的人脸区域会被过滤。无需 torchrun，也无需手动切成 8 份。
 
 ```bash
-nohup .venv/bin/python -u bin/h100.py run input/test.mp4 --gpus 8 --precision bf16 --part-mb 100 > work/test.log 2>&1 &
+nohup .venv/bin/python -u bin/h100.py run input/test.mp4 --gpus 8 --precision bf16 \
+  --scheduler window --batch-size 2 --encoders 4 --part-mb 100 > work/test.log 2>&1 &
 tail -f work/test.log
 ```
 
@@ -55,11 +58,27 @@ tail -f work/test.log
 ```
 
 - `frames` 是已扫描帧数，`restore` 是跟踪后需要处理的唯一帧数，`ltx` 是其中分给 LTX 的唯一帧数。多个区域和相邻窗口重叠会使 `ltx_with_overlap` 的帧次增加。
-- 按 30 秒切分工作单元。每个进程绑定一张卡，分阶段加载模型并在该阶段复用。长片跨工作单元独立跟踪，目标跨段时可能出现轻微差异。保持原画面尺寸和帧率，视频统一重编码为 HEVC，默认 CRF 16。生成细节可能偏离原始内容。
-- 可设置 `CUDA_VISIBLE_DEVICES` 指定可见设备。参数 `--gpus` 是卡数。模型不跨卡切分，短片的片段数少于卡数时不会占满所有卡。可选 `--compile` 开启 torch.compile，首次编译可能较慢。默认关闭以便排错。
+- 30 秒分段用于扫描、编码与断点。跨分段独立跟踪，目标跨段时可能出现轻微差异。保持原画面尺寸和帧率，视频统一重编码为 HEVC，默认 CRF 16。生成细节可能偏离原始内容。
+- 可设置 `CUDA_VISIBLE_DEVICES` 指定可见设备。参数 `--gpus` 是卡数。每个进程绑定一张卡并复用模型。可选 `--compile` 开启 torch.compile，首次编译可能较慢。默认关闭以便排错。
 - 如果明确选择 `--precision int8`，会改用原版 Kiyo 的蒸馏 INT8 计算，不能和同一任务已生成的 BF16 片段混用。规则网格物体素材可选 `--detector grid`，此模式不识别人脸。默认 `--detector rf` 适用于自动扫描。
 
+### 窗口调度和批大小
+
+- `--scheduler auto` 在 BF16 且 `--ltx-min-size 0` 时采用窗口调度，这是默认值。混合轻量模型或 INT8 的任务自动使用原分段调度。可用 `--scheduler segment` 复现旧调度。
+- 在窗口模式下，调度器优先让空闲卡领到任务。不同分段、不同目标的窗口可以并发。同一轨迹的续窗必须等待前序结果，使用原始 96 帧窗口、12 帧重叠和 9 帧重投影参考。没有足够的独立任务时，加载阶段、片尾或单条长轨迹仍可能出现空闲。
+- 每张卡预取下一批的裁剪输入，只将长度一致、参考条件布局一致的窗口沿批维度合并。VAE 仍逐窗编解码，去噪器按批执行，随机种子、两步采样、BF16 路径、512² 画布、羽化和输出编码设置保持不变。显存不足只缩小该卡批次重试，单窗仍失败时保留断点并报错。
+- `--batch-size` 允许 1–8。建议先用 2，显存有余量且就绪队列充足时再实测 4。批量越大不一定越快。比较时使用相同素材、不同输入文件名主干，避免复用旧结果。若要避免批量计算引入舍入差异，可保留窗口调度并用 `--batch-size 1`。
+- `--encoders 4` 指定并行贴回和编码的 CPU 进程数。每张卡还会使用 FFmpeg 预取输入。应将 `work/` 放在快速本地 NVMe 上，另为无损窗口缓存预留空间。`--window-cache-gib 24` 限制同时接纳的分段所需的窗口缓存预算，单个分段超过预算会提示增大该值。该预算不包含成片和已编码分段。
+
 ## 4. 查看进度、暂停及续跑
+
+修复时可在另一终端查看每张卡的实时统计。扫描期间将文件名换为 `gpu-scan.json`。这两份文件按阶段保存在对应的任务目录，每秒左右刷新，阶段结束后保留本次运行的汇总。该命令不读取视频。
+
+```bash
+.venv/bin/python bin/gpu_stats.py work/test/gpu-render.json --watch
+```
+
+`Util%`、`Avg%`、`Peak%` 是 nvidia-smi 的整卡采样值，包含空闲期和同卡其他程序。`MiB-peak` 是采样显存峰值。若采样不可用会显示 `-`，计时仍然可用。`LTX(s)` 是窗口模式下推理的累计墙钟秒数，`s/win` 是摊到每窗的时间，`Avg-B` 是实际平均批大小。JSON 中 `by_kind` 分别记录加载、输入准备、推理及写缓存时间。输入预取可与推理重叠，`Work(s)` 是任务耗时之和，不能直接当作整机耗时。中断后续跑会重新统计本轮的 GPU 数据，已完成工作仍按断点计算。
 
 前台运行时，终端自动显示 `tqdm`。扫描和修复各有一条进度条，主进程汇总各卡的帧数、速度、预计剩余时间和已完成分段。扫描条的 `ltx`、修复条的 `restored` 仅统计已经写入断点的分段。当前帧数还包括各卡正在处理的部分，恢复任务时从已确认的断点继续。模型下载与校验、成片合并、解码验证和下载分片也有进度提示。
 
@@ -78,7 +97,7 @@ tail -f work/test.log
 .venv/bin/python bin/h100.py pause input/test.mp4
 ```
 
-暂停会等待已派发的分段完成。暂停或服务器重启后，重新执行相同的 `run` 命令。程序按文件摘要、分段设置及渲染配置校验断点，跳过已完成片段。每段通过校验后会立即删除对应遮罩和中间缓存。保留已编码的分段用于断点恢复，完整成片通过帧数、时长、AAC 载荷和解码验证后释放。请勿在运行时删除 `work/test/`。
+暂停会等待已派发的窗口和编码任务完成。暂停或服务器重启后，重新执行相同的 `run` 命令。程序校验输入与配置，跳过已提交的分段，复用校验通过且前序有效的窗口。窗口结果在 `work/test/windows/` 中以无损 uint8 BGR 缓存，含私人画面，请保护此目录。分段通过校验后删除对应遮罩和窗口缓存。已编码的分段在完整成片通过帧数、时长、AAC 载荷和解码验证后释放。不要在运行时修改代码或删除工作目录。
 
 ## 5. 下载
 

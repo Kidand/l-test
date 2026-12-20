@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Validate the real gated checkpoint, adapters and GPU before a long batch."""
+"""Validate the real gated checkpoint, adapters and GPU on synthetic windows."""
+import argparse
+import math
 import os
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -11,7 +14,72 @@ os.environ.update(KUKKIRI_NVVIDEO="0", KUKKIRI_DEVICE="cuda", KUKKIRI_NATIVE_BF1
                   TRANSFORMERS_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
 
 
+def differences(reference, trial):
+    """Bound temporary memory for full 96-frame, 512x512 BGR comparisons."""
+    import numpy as np
+
+    if reference.shape != trial.shape or reference.dtype != np.uint8 or trial.dtype != np.uint8:
+        raise ValueError("Unexpected window layout or dtype")
+    absolute, squared, peak = 0, 0, 0
+    for a, b in zip(reference, trial, strict=True):
+        delta = np.abs(a.astype(np.int16) - b)
+        peak = max(peak, int(delta.max()))
+        absolute += int(delta.sum())
+        squared += int(np.square(delta, dtype=np.int32).sum(dtype=np.int64))
+    psnr = 10 * math.log10(255**2 * reference.size / squared) if squared else math.inf
+    return absolute / reference.size, peak, psnr
+
+
+def check_windows(model, count, n):
+    import numpy as np
+    from kukkiri.geometry import LEAD, SEAM
+
+    rng = np.random.default_rng(42)
+
+    def synthetic(frames):
+        small = rng.integers(0, 256, (frames, 32, 32, 3), dtype=np.uint8)
+        return small.repeat(16, axis=1).repeat(16, axis=2)
+
+    clips = [synthetic(n) for _ in range(count)]
+    leads = [None] * count
+    caution = False
+    for stage in ("first", "continuation"):
+        start = time.perf_counter()
+        serial = [model.restore_canvas(x, lead) for x, lead in zip(clips, leads, strict=True)]
+        elapsed = time.perf_counter() - start
+        for ref in serial:
+            if ref.shape != clips[0].shape or ref.dtype != np.uint8 or ref.std() < 1.0:
+                raise RuntimeError("LTX self-test failed: invalid serial output")
+        if count > 1:
+            start = time.perf_counter()
+            results = model.restore_batch(clips, leads)
+            seconds = time.perf_counter() - start
+            print(f"{stage}: {count} x {n} frames, serial {elapsed:.2f}s, batch {seconds:.2f}s")
+            for index, (ref, trial) in enumerate(zip(serial, results, strict=True)):
+                mae, peak, psnr = differences(ref, trial)
+                print(f"  item {index}: MAE={mae:.4f}/255 max={peak}/255 PSNR={psnr:.2f}dB")
+                # A conservative diagnostic threshold, not a perceptual quality guarantee.
+                caution |= mae > 2 or psnr < 35
+            del results
+        else:
+            print(f"{stage}: {n} frames, serial {elapsed:.2f}s")
+        if stage == "first":
+            # Both paths receive the exact same history for the continuation test.
+            leads = [r[-SEAM:][:LEAD].copy() for r in serial]
+            clips = [np.concatenate([x[-SEAM:], synthetic(n-SEAM)]) for x in clips]
+        del serial
+    if caution:
+        raise SystemExit("Large synthetic serial/batch difference (MAE > 2 or PSNR < 35 dB). "
+                         "Use --batch-size 1 for the original serial computation.")
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--batch-size", type=int, default=2, help="Compare this many independent windows (1 = serial)")
+    parser.add_argument("--frames", type=int, default=17, help="Frames per window; use 96 for the full-length test")
+    args = parser.parse_args()
+    if not 1 <= args.batch_size <= 8 or not 13 <= args.frames <= 96:
+        parser.error("Expected --batch-size 1..8 and --frames 13..96.")
     import torch
     import numpy as np
     from fetch_bf16 import TARGET, verify
@@ -34,13 +102,11 @@ def main():
     model = LtxRestorer(folder,version="ltx-v1.2",compile=False,resident_blocks=None)
     if any(isinstance(m,Int8Linear) for m in model.model.modules()):
         raise RuntimeError("Unexpected INT8 projection in the Dev model")
-    n=9
-    clip=np.random.default_rng(42).integers(0,256,(n,32,32,3),dtype=np.uint8)
-    clip=clip.repeat(16,axis=1).repeat(16,axis=2)
-    out=model.restore_canvas(clip)
-    if out.shape!=clip.shape or out.dtype!=np.uint8 or out.std()<1.0:
-        raise RuntimeError("LTX self-test failed: invalid output")
-    print(f"RF-DETR and LTX-2.5 Dev BF16 + Kiyo v1.2 loaded. Synthetic {n}-frame check passed.")
+    try:
+        check_windows(model, args.batch_size, args.frames)
+    except torch.OutOfMemoryError:
+        raise SystemExit("LTX self-test ran out of VRAM. Reduce --batch-size or use --batch-size 1.") from None
+    print("RF-DETR and LTX-2.5 Dev BF16 + Kiyo v1.2 synthetic checks passed.")
 
 
 if __name__=="__main__":
