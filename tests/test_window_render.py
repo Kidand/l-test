@@ -1,6 +1,7 @@
 """CPU end-to-end parity: replace only the model and CUDA API with deterministic fakes."""
 import base64
 import json
+import signal
 import os
 from pathlib import Path
 import subprocess
@@ -16,6 +17,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "bin"), str(ROOT)]
 import h100
+from kukkiri.detector import Detection
+from kukkiri.tracker import FACE_LABEL
 from gpu_stats import GpuStats
 from long_scan import atomic, read_masks, workload
 from window_pool import schedule, gpu_loop
@@ -61,6 +64,74 @@ def video_hash(path):
 
 
 class WindowRenderTest(unittest.TestCase):
+    def test_two_classes_two_tracks_recheck_and_resume(self):
+        """Keep real decoding, fusion, LTX window workers, blending, muxing and output scan."""
+        import window_pool
+
+        class SyntheticRF:
+            model = SimpleNamespace(model=SimpleNamespace(resolution=60))
+            views = 0
+
+            def detect_frames(self, batch, batch_size):
+                result = []
+                for image in batch:
+                    index = self.views % 5
+                    self.views += 1
+                    if index not in (0, 4):
+                        result.append([])
+                        continue
+                    # One region is only visible in the last tile.
+                    x = 5 if index == 0 else 30
+                    mask = np.zeros(image.shape[:2], bool)
+                    mask[15:32, x:x+14] = True
+                    result.append([Detection((x,15,x+14,32), .99, FACE_LABEL if index else 0, mask)])
+                return result
+
+        with tempfile.TemporaryDirectory() as name, patch.dict(os.environ, CUDA_VISIBLE_DEVICES="0",
+                KUKKIRI_DEVICE="cpu", KUKKIRI_RF_BATCH="7", LTEST_PROGRESS="off"):
+            root = Path(name)
+            src = root/"source.mp4"
+            subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","color=size=192x128:rate=12",
+                            "-frames:v","24","-c:v","libx264","-g","12",str(src)], check=True)
+            args = SimpleNamespace(action="run", input=src, job_name="fresh", seconds=1, gpus=1,
+                                   scheduler="auto", batch_size=2, encoders=1, window_cache_gib=1,
+                                   detector="rf", rf_tiles=True, recheck=True, precision="bf16",
+                                   ltx_min_size=0, compile=False, crf=16, part_mb=100)
+            work = root/"work"/"fresh"
+            jobs = []
+            def dispatch(tasks, fn, opts, folder, record, tick, ids, stats, phase):
+                self.assertIn(phase, ("scan", "recheck"))
+                for i, task in enumerate(tasks):
+                    jobs.append((phase, task[3]))
+                    h100.worker.index = i
+                    record(fn(task))
+                    tick({}, True)
+                    if len(jobs) == 3:
+                        raise InterruptedError("pause after one review segment")
+
+            fake = SimpleNamespace(net=SyntheticRF(), settings=vars(args), counters={})
+            self.addCleanup(signal.signal, signal.SIGINT, signal.getsignal(signal.SIGINT))
+            with patch.object(h100, "ROOT", root), patch.object(h100, "worker", fake, create=True), \
+                    patch.object(h100, "preflight"), patch.object(h100, "_dispatch_segments", dispatch), \
+                    patch.object(window_pool, "schedule", lambda *a: schedule(*a, loop=simulated_gpu)):
+                with self.assertRaises(InterruptedError):
+                    h100.run(args)
+                self.assertTrue((root/"output"/"fresh-parts"/"manifest.json").exists())
+                self.assertFalse((work/"residuals.json").exists())
+                self.assertFalse(list((work/"scan").glob("*.masks")))
+                h100.run(args)
+                self.assertEqual(jobs, [("scan", 0), ("scan", 12), ("recheck", 0), ("recheck", 12)])
+                self.assertEqual(fake.net.views, (24 + 24 + 1)*5)
+                plan = h100.load(work/"plan.json")["totals"]
+                self.assertEqual((plan["ltx"], plan["multi_region_frames"], plan["ltx_regions"]), (24,24,48))
+                counts = h100.load(work/"regions.json")["totals"]
+                self.assertEqual((counts["planned_regions"], counts["blended_regions"]), (48,48))
+                self.assertEqual(h100.load(work/"residuals.json")["totals"]["region_hits"], 48)
+                self.assertEqual(h100.load(work/"status.json")["phase"], "complete")
+                args.rf_tiles = False
+                with self.assertRaisesRegex(ValueError, "--job-name"):
+                    h100.run(args)
+
     def test_native_and_replayed_segments_match(self):
         os.environ.update(CUDA_VISIBLE_DEVICES="",KUKKIRI_DEVICE="cpu",LTEST_CRF="16")
         from kukkiri.remaster import RemasterConfig, _remaster_once

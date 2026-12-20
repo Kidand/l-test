@@ -27,8 +27,14 @@ def det(x=15, width=40, label=0, score=0.93):
 class PlanTests(unittest.TestCase):
     def test_unusable_records(self):
         for records in ([], [(False, [])], [(False, [det(score=0.2)])],
-                        [(False, [det(label=FACE_LABEL)])] * 101):
+                        [(False, [det(label=1)])] * 101):
             self.assertEqual(build_plan(records, HW, 0), [])
+
+    def test_replay_keeps_both_mosaic_classes_across_seam(self):
+        records = [(False, [det(label=FACE_LABEL), det(100, label=FACE_LABEL if i == 55 else 0)])
+                   for i in range(101)]
+        windows = ltx_windows(build_plan(records, HW, 0), HW, 0)
+        self.assertEqual({w.key for w in windows}, {(0, 0), (1, 0), (0, 84), (1, 84)})
 
     def test_exact_seam_weights_and_native_layout(self):
         records = [(False, [det(15 + i // 12)]) for i in range(193)]

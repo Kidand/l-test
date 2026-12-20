@@ -42,7 +42,7 @@ CUDA_VISIBLE_DEVICES=0 .venv/bin/python scripts/check_model.py --batch-size 2 --
 
 将视频直接传到服务器的 `l-test/input/test.mp4`。也可以用其他文件名，不同任务使用不同的文件名主干。当前长片入口支持从 0 开始的整数恒定帧率、无旋转的 8 位限幅 yuv420p 单视频流，可带一条 AAC 音轨。支持无声视频。字幕和额外数据轨不包含在输出内。
 
-以下命令从仓库根目录执行。默认用所有符合条件的区域跑 LTX，原版检测器标记的人脸区域会被过滤。无需 torchrun，也无需手动切成 8 份。
+以下命令从仓库根目录执行。H100 入口将 RF-DETR 的普通马赛克与人脸马赛克候选统一送入跟踪和修复，不再按人脸标签排除整条轨迹。模型生成的细节可能失真，不能用于确认真实身份。无需 torchrun，也无需手动切成 8 份。
 
 ```bash
 nohup .venv/bin/python -u bin/h100.py run input/test.mp4 --gpus 8 --precision bf16 \
@@ -62,6 +62,23 @@ tail -f work/test.log
 - 可设置 `CUDA_VISIBLE_DEVICES` 指定可见设备。参数 `--gpus` 是卡数。每个进程绑定一张卡并复用模型。可选 `--compile` 开启 torch.compile，首次编译可能较慢。默认关闭以便排错。
 - 如果明确选择 `--precision int8`，会改用原版 Kiyo 的蒸馏 INT8 计算，不能和同一任务已生成的 BF16 片段混用。规则网格物体素材可选 `--detector grid`，此模式不识别人脸。默认 `--detector rf` 适用于自动扫描。
 
+### 多区域检测与旧任务重跑
+
+扫描版本已升级。新版不会复用旧版的遮罩、窗口或成片。对同一输入文件重跑时，用 `--job-name` 指定新任务名，可避免复制输入和覆盖旧结果。暂停、续跑、分步执行以及查看进度时沿用同一任务名。
+
+```bash
+.venv/bin/python bin/h100.py run input/test.mp4 --job-name test-v2 --gpus 8 \
+  --precision bf16 --scheduler window --batch-size 2 --part-mb 100
+.venv/bin/python bin/h100.py status input/test.mp4 --job-name test-v2 --watch
+```
+
+- 默认 `--detector rf --rf-tiles` 在每一帧跑全图和 4 个重叠分块。FFmpeg 解码一次，直接从原图缩放出两种尺寸。分块来自 640×640 图的四角，每块 384×384，相邻分块交叠 128 像素。跨边界的候选按遮罩拼合和去重。轻微相交的区域可以形成独立轨迹，短暂漏检会按运动和缩放插值遮罩。分段边界与切场处重置跟踪。
+- 每帧有 5 个检测输入，扫描和复检会更耗时。如需对照，可用 `--no-rf-tiles` 只做全图检测。环境变量 `KUKKIRI_RF_BATCH` 控制每批检测输入数，默认 32。LTX 精度和批大小由独立参数控制。更改检测设置需换任务名。
+- `plan.json` 的 `detected_regions` 为检测出的区域总次数，`planned_regions` 和 `ltx_regions` 按轨迹和帧去重，`multi_region_frames` 为同时安排两个及以上区域的帧数，`max_regions` 为单帧最多区域数。举例来说，两个区域同时持续 100 帧，均走 LTX，`ltx` 为 100，`ltx_regions` 为 200。
+- `regions.json` 记录实际贴回情况。`blended_regions` 只计合并重叠窗口后有效贴回权重大于零的区域次数，`empty_alpha_regions` 表示权重全零，缺失推理结果会触发错误。区域有有效权重仍无法保证视觉效果。每段 `tracks` 中的帧号相对于分段起点，区间含起点、不含终点。
+- 完整 MP4 与下载分片通过验证后，默认 `--recheck` 在成片上用相同检测配置逐帧复检，包括之前跳过的帧。可先下载分片。复检单独保存断点和 GPU 统计，不会再次生成或修改视频。用 `--no-recheck` 可跳过此步骤，之后去掉该参数重复同一条命令即可补检。
+- `residuals.csv` 中 `continuous` 表示同一场景连续至少两帧检出候选，`isolated` 表示单帧命中。复检按实际检测统计，不计插值帧。时间区间使用全片时间，含起点、不含终点。疑似残留可能是误检，同一检测器也可能重复漏检。报告不保存画面和坐标。
+
 ### 窗口调度和批大小
 
 - `--scheduler auto` 在 BF16 且 `--ltx-min-size 0` 时采用窗口调度，这是默认值。混合轻量模型或 INT8 的任务自动使用原分段调度。可用 `--scheduler segment` 复现旧调度。
@@ -72,7 +89,7 @@ tail -f work/test.log
 
 ## 4. 查看进度、暂停及续跑
 
-修复时可在另一终端查看每张卡的实时统计。扫描期间将文件名换为 `gpu-scan.json`。这两份文件按阶段保存在对应的任务目录，每秒左右刷新，阶段结束后保留本次运行的汇总。该命令不读取视频。
+修复时可在另一终端查看每张卡的实时统计。扫描和复检期间分别将文件名换为 `gpu-scan.json` 与 `gpu-recheck.json`。这些文件按阶段保存在对应的任务目录，每秒左右刷新，阶段结束后保留本次运行的汇总。该命令不读取视频。
 
 ```bash
 .venv/bin/python bin/gpu_stats.py work/test/gpu-render.json --watch
@@ -80,7 +97,7 @@ tail -f work/test.log
 
 `Util%`、`Avg%`、`Peak%` 是 nvidia-smi 的整卡采样值，包含空闲期和同卡其他程序。`MiB-peak` 是采样显存峰值。若采样不可用会显示 `-`，计时仍然可用。`LTX(s)` 是窗口模式下推理的累计墙钟秒数，`s/win` 是摊到每窗的时间，`Avg-B` 是实际平均批大小。JSON 中 `by_kind` 分别记录加载、输入准备、推理及写缓存时间。输入预取可与推理重叠，`Work(s)` 是任务耗时之和，不能直接当作整机耗时。中断后续跑会重新统计本轮的 GPU 数据，已完成工作仍按断点计算。
 
-前台运行时，终端自动显示 `tqdm`。扫描和修复各有一条进度条，主进程汇总各卡的帧数、速度、预计剩余时间和已完成分段。扫描条的 `ltx`、修复条的 `restored` 仅统计已经写入断点的分段。当前帧数还包括各卡正在处理的部分，恢复任务时从已确认的断点继续。模型下载与校验、成片合并、解码验证和下载分片也有进度提示。
+前台运行时，终端自动显示 `tqdm`。扫描、修复和复检各有一条进度条，主进程汇总各卡的帧数、速度、预计剩余时间和已完成分段。扫描条的 `ltx`、修复条的 `restored` 仅统计已经写入断点的分段。当前帧数还包括各卡正在处理的部分，恢复任务时从已确认的断点继续。模型下载与校验、成片合并、解码验证和下载分片也有进度提示。
 
 使用 `nohup` 时默认保留逐段 JSON 日志。另开终端，在项目目录运行以下命令即可跟踪同一任务。文件名应和启动任务时一致。按 `Ctrl+C` 只退出监视，不会暂停处理。
 
@@ -88,7 +105,7 @@ tail -f work/test.log
 .venv/bin/python bin/h100.py status input/test.mp4 --watch
 ```
 
-新版在扫描和修复期间约每两秒更新 `status.json`，含 `frames_done`、`total_frames`、`percent`、`fps` 和 `eta_s`。刚启动或加载模型时 ETA 可能为空。旧任务仍可监视，按已完成分段显示。合并、校验和分片的细进度显示在原前台终端，监视命令显示对应阶段。可通过 `--progress on` 强制显示，或用 `--progress off` 关闭。独立下载、分片脚本使用环境变量 `LTEST_PROGRESS=auto|on|off`。
+新版在扫描、修复和复检期间约每两秒更新 `status.json`，含 `frames_done`、`total_frames`、`percent`、`fps` 和 `eta_s`。刚启动或加载模型时 ETA 可能为空。旧任务仍可监视，按已完成分段显示。合并、校验和分片的细进度显示在原前台终端，监视命令显示对应阶段。可通过 `--progress on` 强制显示，或用 `--progress off` 关闭。独立下载、分片脚本使用环境变量 `LTEST_PROGRESS=auto|on|off`。
 
 只查看一次状态或请求暂停可分别执行以下命令。
 
@@ -107,8 +124,10 @@ tail -f work/test.log
 | `output/test-parts/part-0001.mp4`、`part-0002.mp4` … | 按时间顺序排列的独立 MP4 |
 | `output/test-parts/manifest.json` | 每份的字节数、帧数、时长和 SHA-256 |
 | `work/test/status.json`、`work/test/plan.json` | 任务进度和分段统计，仅保存在服务器 |
+| `work/test/regions.json` | 按分段、轨迹记录计划和有效贴回次数 |
+| `work/test/residuals.csv`、`work/test/residuals.json` | 疑似残留时间区间及复检统计 |
 
-分片目标是 100,000,000 字节，切点对齐关键帧，大小可能略有浮动，最后一份可以更小。这些 MP4 可直接播放。下载分片不再转码。如需补回缺件，可执行以下命令。
+若设置了 `--job-name test-v2`，上表中的 `test` 相应变为 `test-v2`。分片目标是 100,000,000 字节，切点对齐关键帧，大小可能略有浮动，最后一份可以更小。这些 MP4 可直接播放。下载分片不再转码。如需补回缺件，可执行以下命令。
 
 ```bash
 .venv/bin/python bin/split_downloads.py output/test.mp4 output/test-parts --target-mb 100

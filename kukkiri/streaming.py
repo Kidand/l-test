@@ -240,8 +240,62 @@ def _layer_over(layer: dict, rect, crop, m, frame_hw) -> None:
         layer[name][:, y0:y1, x0:x1] = layer[name][:, y0:y1, x0:x1] * (1.0 - m) + over * m
 
 
+class RegionStats:
+    """Record each track/frame after overlapping windows have been combined.
+
+    Only store one scalar per crop. Keep reductions on the compositor's device
+    until the segment finishes so the tail stream never waits on a metric.
+    """
+
+    _BLOCK = 1024
+
+    def __init__(self):
+        self._entries: list[tuple[int, int, int | None]] = []
+        self._maxima = []
+        self._count = 0
+
+    def record(self, track_id: int, fi: int, alpha=None) -> None:
+        import torch
+
+        idx = None
+        if alpha is not None:
+            idx = self._count
+            offset = idx % self._BLOCK
+            if offset == 0:
+                self._maxima.append(alpha.new_empty((self._BLOCK,)))
+            torch.amax(alpha.detach(), dim=(), out=self._maxima[-1][offset])
+            self._count += 1
+        self._entries.append((track_id, fi, idx))
+
+    def summary(self) -> dict:
+        """Return JSON counters and half-open, segment-local failure ranges."""
+        import torch
+
+        valid = (torch.cat(self._maxima)[:self._count] > 0).tolist() if self._count else []
+        tracks = {}
+        for track_id, fi, idx in self._entries:
+            if track_id not in tracks:
+                tracks[track_id] = dict(track_id=track_id, start=fi, planned=0, blended=0,
+                                        missing=0, empty_alpha=0, missing_ranges=[], empty_alpha_ranges=[])
+            row = tracks[track_id]
+            row["end"] = fi + 1
+            row["planned"] += 1
+            if idx is not None and valid[idx]:
+                row["blended"] += 1
+                continue
+            reason = "missing" if idx is None else "empty_alpha"
+            row[reason] += 1
+            ranges = row[reason + "_ranges"]
+            if ranges and ranges[-1][1] == fi:
+                ranges[-1][1] += 1
+            else:
+                ranges.append([fi, fi + 1])
+        totals = {k: sum(t[k] for t in tracks.values()) for k in ("planned", "blended", "empty_alpha", "missing")}
+        return dict(**totals, tracks=[tracks[k] for k in sorted(tracks)])
+
+
 def _blend_frame_gpu(fi: int, tracks: "list[Track]", acc: dict, frame: np.ndarray, frame_hw, layer: dict | None = None,
-                     ahead: AlphasAhead | None = None) -> bool:
+                     ahead: AlphasAhead | None = None, region_stats: RegionStats | None = None) -> bool:
     import torch
 
     touched = False
@@ -252,6 +306,8 @@ def _blend_frame_gpu(fi: int, tracks: "list[Track]", acc: dict, frame: np.ndarra
         key = (tr.track_id, fi)
         made = ahead.take(key) if ahead is not None else None
         if key not in acc:
+            if region_stats is not None:
+                region_stats.record(*key)
             continue
         s, tot, rect = _sum_crops(acc.pop(key))
         x0, y0, x1, y1 = rect
@@ -272,6 +328,8 @@ def _blend_frame_gpu(fi: int, tracks: "list[Track]", acc: dict, frame: np.ndarra
             if cover is None:
                 cover = torch.zeros((1, *frame_hw), device=s.device)
             cover[:, y0:y1, x0:x1] = torch.maximum(cover[:, y0:y1, x0:x1], m[:1])
+        if region_stats is not None:
+            region_stats.record(*key, alpha=m)
         if isinstance(frame, torch.Tensor):
             region = frame[y0:y1, x0:x1].permute(2, 0, 1).float()
             if fix and sigma > 0:
@@ -374,7 +432,8 @@ def _hand_back_idle() -> None:
     _idle_last[0] = now
     torch.cuda.empty_cache()
 
-def restore_stream(source: JobSource, frames, restorer, sink, min_ahead: int = 2 * CLIP, layer_sink=None) -> set[int]:
+def restore_stream(source: JobSource, frames, restorer, sink, min_ahead: int = 2 * CLIP, layer_sink=None,
+                   region_stats: RegionStats | None = None) -> set[int]:
     pending, by_frame = source.pending, source.by_frame
     frame_hw = getattr(frames, "hw", None) or frames[0].shape[:2]
     acc: dict = {}
@@ -408,7 +467,7 @@ def restore_stream(source: JobSource, frames, restorer, sink, min_ahead: int = 2
                 trs = by_frame.pop(nxt, ())
             layer = {} if layer_sink else None
             if trs and _blend_frame_gpu(nxt, sorted(trs, key=lambda t: (nxt in t.fade, t.start, t.track_id)), acc, f, frame_hw,
-                                        layer, ahead):
+                                        layer, ahead, region_stats):
                 touched.add(nxt)
             if layer_sink:
                 layer_sink(nxt, layer)

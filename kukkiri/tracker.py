@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+import cv2
 import numpy as np
 
 from kukkiri.detector import Detection
@@ -9,10 +10,10 @@ from kukkiri.detector import Detection
 Box = tuple[int, int, int, int]
 
 BOX_MERGE_IOU = 0.5
+MASK_CONTAINMENT = 0.8
 FACE_LABEL = 2
 FACE_TRACK_SHARE = 0.5
 SPAN_COVER = 0.7
-SPAN_TRACK_IOU = 0.7
 ABSORB_COVER = 0.5
 SPLIT_COVER = 0.5
 FILL_AGREE = 0.7
@@ -39,47 +40,51 @@ def _boxes_touch(a: Box, b: Box) -> bool:
 
 def _same_region(a: Detection, b: Detection) -> bool:
     if a.mask is not None and b.mask is not None and a.mask.shape == b.mask.shape:
-        return _boxes_touch(a.box, b.box) and bool(np.logical_and(a.mask, b.mask).any())
+        if not _boxes_touch(a.box, b.box):
+            return False
+        common = np.count_nonzero(np.logical_and(a.mask, b.mask))
+        if not common:
+            return False
+        na, nb = np.count_nonzero(a.mask), np.count_nonzero(b.mask)
+        # Full-view and tile detections can differ in extent at the tile boundary.
+        return (common > BOX_MERGE_IOU * (na + nb - common)
+                or common >= MASK_CONTAINMENT * min(na, nb))
     return iou(a.box, b.box) > BOX_MERGE_IOU
 
 
-def _drop_spanning(dets: list[Detection], track_boxes: list[Box] = (), iou_threshold: float = 0.3) -> list[Detection]:
+def _drop_spanning(dets: list[Detection]) -> list[Detection]:
+    """Keep separate parts when they explain a larger, redundant detection."""
+    if len(dets) < 3:
+        return dets
+    areas = [np.count_nonzero(d.mask) if d.mask is not None else 0 for d in dets]
     keep = []
-    for d in dets:
-        if d.mask is not None:
-            stronger = [o for o in dets if o is not d and o.score > d.score and o.mask is not None
-                        and o.mask.shape == d.mask.shape and np.logical_and(o.mask, d.mask).any()]
-            separate = any(not np.logical_and(a.mask, b.mask).any() for i, a in enumerate(stronger) for b in stronger[i + 1:])
-            spans = separate and np.logical_and(d.mask, np.logical_or.reduce([o.mask for o in stronger])).sum() >= SPAN_COVER * d.mask.sum()
-            own = [b for b in track_boxes if iou(b, d.box) >= SPAN_TRACK_IOU]
-            parts_followed = any(iou(b, o.box) > iou_threshold for b in track_boxes if b not in own for o in stronger)
-            if spans and (not own or parts_followed):
+    for d, area in zip(dets, areas):
+        # Confidence scores from differently scaled views need not be ordered.
+        parts = [o.mask for o, size in zip(dets, areas)
+                 if 0 < size < area and _boxes_touch(o.box, d.box) and o.mask.shape == d.mask.shape
+                 and np.count_nonzero(np.logical_and(o.mask, d.mask)) >= SPAN_COVER * size]
+        # Suppression must not discard pixels visible only in the whole-frame view.
+        if len(parts) >= 2 and _inside(d.mask, np.logical_or.reduce(parts)) == 1:
+            if any(np.count_nonzero(np.logical_and(a, b)) < 0.2 * min(np.count_nonzero(a), np.count_nonzero(b))
+                   for i, a in enumerate(parts) for b in parts[i+1:]):
                 continue
         keep.append(d)
     return keep
 
 
 def merge_regions(dets: list[Detection]) -> list[Detection]:
-    n = len(dets)
-    if n < 2:
-        return list(dets)
-    parent = list(range(n))
-
-    def root(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    for i in range(n):
-        for j in range(i + 1, n):
-            if _same_region(dets[i], dets[j]):
-                parent[root(i)] = root(j)
-    groups: dict[int, list[Detection]] = {}
-    for i, d in enumerate(dets):
-        groups.setdefault(root(i), []).append(d)
+    # Require agreement with every member. A chain of partial duplicates must
+    # not fuse two otherwise independent objects into one LTX window.
+    groups: list[list[Detection]] = []
+    for d in _drop_spanning(dets):
+        for group in groups:
+            if all(_same_region(d, other) for other in group):
+                group.append(d)
+                break
+        else:
+            groups.append([d])
     out = []
-    for g in groups.values():
+    for g in groups:
         if len(g) == 1:
             out.append(g[0])
             continue
@@ -94,7 +99,44 @@ def merge_regions(dets: list[Detection]) -> list[Detection]:
 
 
 def _inside(a: np.ndarray, b: np.ndarray) -> float:
-    return np.logical_and(a, b).sum() / max(int(a.sum()), 1)
+    return np.count_nonzero(np.logical_and(a, b)) / max(np.count_nonzero(a), 1)
+
+
+def _mask_iou(a: np.ndarray | None, b: np.ndarray | None) -> float:
+    if a is None or b is None or a.shape != b.shape:
+        return 0.0
+    common = np.count_nonzero(np.logical_and(a, b))
+    return common / max(np.count_nonzero(a) + np.count_nonzero(b) - common, 1)
+
+
+def _mask_bounds(mask: np.ndarray) -> Box:
+    x, y, w, h = cv2.boundingRect(mask.astype(np.uint8, copy=False))
+    return x, y, x+w, y+h
+
+
+def _between_masks(a: np.ndarray | None, b: np.ndarray | None, t: float) -> np.ndarray | None:
+    """Move the nearer silhouette into the gap, in the mask's own coordinate system."""
+    if a is None or not a.any():
+        return b
+    if b is None or not b.any():
+        return a
+    near = a if t < 0.5 else b
+    if a.shape != b.shape:
+        return near
+    # Track boxes are full-resolution while cached masks are often downsampled.
+    start, end = _mask_bounds(a), _mask_bounds(b)
+    source = start if t < 0.5 else end
+    target = tuple(round(x + t * (y - x)) for x, y in zip(start, end))
+    if source == target:
+        return near
+    left, top, right, bottom = source
+    x, y, x1, y1 = target
+    if x1 <= x or y1 <= y:
+        return near
+    crop = near[top:bottom, left:right].astype(np.uint8, copy=False)
+    moved = np.zeros_like(near)
+    moved[y:y1, x:x1] = cv2.resize(crop, (x1-x, y1-y), interpolation=cv2.INTER_NEAREST_EXACT)
+    return moved if moved.any() else near
 
 
 def _split_parent(r: Detection, fi: int, matched: dict, regions: list) -> "Track | None":
@@ -168,7 +210,7 @@ class Track:
             for f in range(a + 1, fi):
                 t = (f - a) / (fi - a)
                 self.boxes[f] = tuple(int(round(x)) for x in ba + t * (bb - ba))
-                m = self.masks.get(a) if t < 0.5 else det.mask
+                m = _between_masks(self.masks.get(a), det.mask, t)
                 if m is not None:
                     self.masks[f] = m
         self.boxes[fi] = det.box
@@ -190,18 +232,26 @@ class GappedTracker:
         self.mosaic_at = None
 
     def push(self, fi: int, dets: list[Detection]) -> list[Track]:
-        regions = merge_regions(_drop_spanning(list(dets), [tr.boxes[tr.seen[-1]] for tr in self.active], self.iou_threshold))
+        # RF scan has already fused tile and full-frame candidates. Applying
+        # containment again to their unions can join previously distinct groups.
+        regions = dets if all(d.fused for d in dets) else merge_regions(dets)
         used_t, used_r = set(), set()
         matched: dict[int, Track] = {}
         for box_of in (lambda tr: tr.predict(fi), lambda tr: tr.boxes[tr.seen[-1]]):
-            pairs = sorted(
-                ((iou(box_of(tr), r.box), ti, ri) for ti, tr in enumerate(self.active) for ri, r in enumerate(regions)
-                 if ti not in used_t and ri not in used_r),
-                reverse=True,
-            )
-            for overlap, ti, ri in pairs:
-                if overlap <= self.iou_threshold:
-                    break
+            pairs = []
+            for ti, tr in enumerate(self.active):
+                if ti in used_t:
+                    continue
+                box = box_of(tr)
+                for ri, r in enumerate(regions):
+                    if ri in used_r:
+                        continue
+                    overlap = iou(box, r.box)
+                    if overlap > self.iou_threshold:
+                        # Contours disambiguate equal boxes when detection order changes.
+                        tie = _mask_iou(tr.masks.get(tr.seen[-1]), r.mask) if len(regions) > 1 or len(self.active) > 1 else 0
+                        pairs.append((overlap, tie, ti, ri))
+            for _, _, ti, ri in sorted(pairs, reverse=True):
                 if ti in used_t or ri in used_r:
                     continue
                 used_t.add(ti)

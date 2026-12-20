@@ -96,6 +96,7 @@ class RemasterResult:
     tracks: list[tuple[int, int, float]] = field(default_factory=list)
     face_tracks: list[tuple[int, int]] = field(default_factory=list)
     patch: str = ""
+    region_stats: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -589,15 +590,19 @@ def _detect_loop(detector, bq, tk, em, source, stats, cut_tv: float, vr=None, fi
 
     source_w = [0]
     is_face: dict[int, bool] = {}
+    replay = getattr(detector, "replay", None)
 
     def face(tr) -> bool:
+        # H100 replay plans every mosaic class. Keep the bundled live detector
+        # policy separate from cached scan, window planning and composition.
+        if replay is not None:
+            return False
         if tr.track_id not in is_face:
             is_face[tr.track_id] = is_face_track(tr)
         return is_face[tr.track_id]
 
     begun: set[int] = set()
     recent: dict = {}
-    replay = getattr(detector, "replay", None)
     if replay is None:
         tk.mosaic_at = (lambda f, cells: False) if vr else (lambda f, cells: looks_mosaic(recent.get(f), cells))
 
@@ -606,7 +611,7 @@ def _detect_loop(detector, bq, tk, em, source, stats, cut_tv: float, vr=None, fi
             return
         begun.add(tr.track_id)
         p = tr.split_from
-        if p is not None and not face(tr) and not is_face.get(p.track_id, is_face_track(p)):
+        if p is not None and not face(tr) and (replay is not None or not is_face.get(p.track_id, is_face_track(p))):
             tk.hand_in(tr, SEAM)
         tr.split_from = None
 
@@ -617,7 +622,7 @@ def _detect_loop(detector, bq, tk, em, source, stats, cut_tv: float, vr=None, fi
             begun.discard(tr.track_id)
             verdict = face(tr)
             ab = tr.absorbed_by
-            if ab is not None and not verdict and not is_face.get(ab.track_id, is_face_track(ab)):
+            if ab is not None and not verdict and (replay is not None or not is_face.get(ab.track_id, is_face_track(ab))):
                 tk.hand_over(tr, SEAM)
             tr.absorbed_by = None
             is_face.pop(tr.track_id, None)
@@ -962,6 +967,7 @@ def _restore_once(
     from kukkiri.streaming import (
         CANVAS_SIZE,
         JobSource,
+        RegionStats,
         restore_stream,
     )
     from kukkiri.video_io import frame_repeats, plausible_fps, probe
@@ -1159,6 +1165,7 @@ def _restore_once(
             patcher.abort()
 
     source = producer = None
+    region_stats = RegionStats()
     try:
         if detector and detector.trt and not hasattr(detector, "_trt_ctx"):
             detector._trt_init()
@@ -1261,7 +1268,7 @@ def _restore_once(
             producer.start()
             with _one_opencv_thread(getattr(frames, "device", None) is not None):
                 touched = restore_stream(source, frames, restorer, sink, min_ahead=window,
-                                         layer_sink=layer_sink if patcher else None)
+                                         layer_sink=layer_sink if patcher else None, region_stats=region_stats)
             producer.join()
         if "error" in pstats:
             raise pstats["error"]
@@ -1338,4 +1345,5 @@ def _restore_once(
         tracks=tracks,
         face_tracks=faces,
         patch=patch_written,
+        region_stats=region_stats.summary(),
     )

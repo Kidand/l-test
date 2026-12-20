@@ -31,7 +31,7 @@ class ServerTests(unittest.TestCase):
             work=root/"work"
             for name in ("done","parts","scan","tmp"):
                 (work/name).mkdir(parents=True)
-            meta=dict(runner.probe(src),seconds=1)
+            meta=dict(runner.probe(src),seconds=1,detector="grid")
             opts=dict(precision="bf16",compile=False,crf=16,gpus=2,detector="grid")
             rows=runner.scan(src,work,meta,opts)
             self.assertEqual(6,len(rows))
@@ -48,6 +48,16 @@ class ServerTests(unittest.TestCase):
             with patch.object(runner, "dispatch", side_effect=lambda tasks,*_: self.assertFalse(tasks)):
                 runner.render(src,work,meta,opts,rows,second)
             self.assertEqual(runner.sha(target),runner.sha(second))
+            digest = runner.sha(target)
+            check = runner.recheck(target, work, meta, opts, digest)
+            self.assertEqual(check["frames"], 144)
+            self.assertTrue((work/"residuals.csv").is_file())
+            self.assertFalse(list((work/"recheck").glob("*.masks")))
+            self.assertEqual(runner.load(work/"gpu-recheck.json")["phase"], "recheck")
+            with patch.object(runner, "dispatch", side_effect=lambda tasks,*_: self.assertFalse(tasks)):
+                self.assertEqual(check, runner.recheck(target, work, meta, opts, digest))
+            with self.assertRaisesRegex(ValueError, "Recheck input changed"):
+                runner.recheck(target, work, meta, opts, "changed")
             directory=root/"parts"
             manifest=split_downloads(target, directory, 0.065)
             group=runner.load(manifest)["parts"]

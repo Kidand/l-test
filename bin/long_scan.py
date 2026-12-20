@@ -16,12 +16,12 @@ import cv2
 import numpy as np
 from kukkiri.block_grid import detect_luma
 from kukkiri.detector import Detection
-from kukkiri.geometry import clip_spans
 from kukkiri.streaming import routes_to_ltx
-from kukkiri.tracker import GappedTracker
 
 cv2.setNumThreads(1)
-VERSION = 1
+# Version 2 changes mask fusion, tracking and which classes enter the plan.
+# Neither old masks nor already rendered segments are valid checkpoints.
+VERSION = 2
 MIN_SIDE = 0.09
 
 
@@ -61,6 +61,8 @@ def pack(gray):
     for mask, score, _ in detect_luma(gray):
         x,y,a,b = cv2.boundingRect(mask.view(np.uint8))
         m = cv2.resize(mask.astype(np.float32), shape, interpolation=cv2.INTER_AREA) >= 0.5
+        if not m.any():
+            continue
         bits = zlib.compress(np.packbits(m).tobytes(), level=1)
         dets.append([[x,y,x+a,y+b], score, base64.b64encode(bits).decode("ascii")])
     return dets
@@ -74,32 +76,39 @@ def unpack(dets, meta):
     for box, score, b64 in dets:
         data = zlib.decompress(base64.b64decode(b64))
         mask = np.unpackbits(np.frombuffer(data,np.uint8),count=rows*cols).reshape(rows,cols).view(bool)
-        result.append(Detection(tuple(box),score,label=0,mask=mask))
+        result.append(Detection(tuple(box), score, label=0, mask=mask, fused=meta.get("detector") == "rf"))
     return result
 
 
-def workload(records,meta):
-    tracker = GappedTracker()
-    total, ltx, basic = set(), set(), set()
+def workload(records, meta):
+    """Use the same tracker and seam logic as render. Count each (track, frame) once."""
+    from window_plan import build_plan
+
+    hw = meta["height"], meta["width"]
+    decoded = [(cut, unpack(dets, meta)) for cut, dets in records]
+    jobs = build_plan(decoded, hw, meta["min_side"])
+    spans = {}
     windows = work = 0
-    def count(closed):
-        nonlocal windows,work
-        for track in closed:
-            for span in clip_spans(track.start,track.end):
-                total.update(span)
-                if routes_to_ltx(track,span,meta["min_side"],meta["height"]):
-                    windows += 1
-                    work += len(span)
-                    ltx.update(span)
-                else:
-                    basic.update(span)
-    for i,(cut,dets) in enumerate(records):
-        if cut:
-            count(tracker.finish())
-        count(tracker.push(i,unpack(dets,meta)))
-    count(tracker.finish())
-    return dict(frames=len(records),detected=sum(bool(d) for _,d in records),restore=len(total),
-                ltx=len(ltx),basic_only=len(basic-ltx),windows=windows,ltx_with_overlap=work)
+    for _, track, span, _ in jobs:
+        spans[track.track_id] = track
+        if routes_to_ltx(track, span, meta["min_side"], hw[0]):
+            windows += 1
+            work += len(span)
+    active = np.zeros(len(records), dtype=np.int32)
+    ltx = set()
+    tracks = []
+    for tid, tr in sorted(spans.items()):
+        active[tr.start:tr.end + 1] += 1
+        ltx.update(tr.ltx_frames)
+        tracks.append(dict(track_id=tid, start=tr.start, end=tr.end + 1,
+                           detected=len(tr.seen), planned=tr.end + 1 - tr.start,
+                           ltx=len(tr.ltx_frames)))
+    restore = int(np.count_nonzero(active))
+    return dict(frames=len(records), detected=sum(bool(d) for _, d in records), restore=restore,
+                ltx=len(ltx), basic_only=restore-len(ltx), windows=windows, ltx_with_overlap=work,
+                detected_regions=sum(len(d) for _, d in records), planned_regions=int(active.sum()),
+                track_count=len(tracks), tracks=tracks, ltx_regions=sum(t["ltx"] for t in tracks),
+                multi_region_frames=int(np.count_nonzero(active > 1)), max_regions=int(active.max(initial=0)))
 
 
 def decode_scan(src,meta,a,b,hw,progress=None):

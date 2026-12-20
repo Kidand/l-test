@@ -111,6 +111,32 @@ def scan_part(task):
     return scan_one(src,meta,folder,start,end,worker.net,progress=_report_frames)
 
 
+def recheck_part(task):
+    """Re-scan the encoded output, including frames without planned work."""
+    from long_scan import decode_scan, unpack
+    from residuals import analyze
+
+    target, meta, folder, start, end = task
+    # Preserve the first cut flag when assembling time ranges across segments.
+    first = max(0, start-1)
+    def report(count):
+        _report_frames(max(0, count-(start-first)))
+
+    if worker.settings["detector"] == "grid":
+        records = decode_scan(target, meta, first, end, False, progress=report)
+    else:
+        from rf_scan import detector, segment
+        if worker.net is None:
+            worker.net = detector(meta)
+        records = segment(target, meta, worker.net, first, end, progress=report)
+    records = records[start-first:]
+    if len(records) != end-start:
+        raise RuntimeError("Incomplete recheck")
+    row = analyze([(cut, unpack(dets, meta)) for cut, dets in records], meta, start)
+    save(folder/f"{start:09d}.json", row)
+    return row
+
+
 def models(ltx, meta):
     import torch
     from kukkiri.weights import restorer_weights
@@ -157,6 +183,7 @@ def render_part(task, window_paths=None):
     try:
         stage = scratch/"part.hevc"
         touched = 0
+        regions = dict(planned=0, blended=0, empty_alpha=0, missing=0, tracks=[])
         if row["restore"]:
             from kukkiri.remaster import RemasterConfig, _remaster_once
             ltx = bool(row["ltx"])
@@ -178,15 +205,23 @@ def render_part(task, window_paths=None):
                 frame_range=(row["start"],row["end"]),part=True,input_matrix=meta["matrix"],
                 cached_models=(detector,restorer))
             touched = result.frames_touched
+            regions = result.region_stats
             if result.frames!=row["frames"] or touched!=row["restore"]:
                 raise RuntimeError(f"Segment {name}: restored frame count differs from plan.")
+            expected = {t["track_id"]: t["planned"] for t in row["tracks"]}
+            actual = {t["track_id"]: t["planned"] for t in regions["tracks"]}
+            if actual != expected or regions["planned"] != row["planned_regions"]:
+                raise RuntimeError(f"Segment {name}: composited tracks differ from plan.")
+            if regions["missing"]:
+                raise RuntimeError(f"Segment {name}: missing {regions['missing']} region results.")
         else:
             plain(src,stage,meta,row)
         if not verify_part(stage,row["frames"]):
             raise RuntimeError(f"Segment {name}: invalid HEVC frame count or keyframe.")
         with stage.open("rb") as f:
             os.fsync(f.fileno())
-        record = dict(start=row["start"],frames=row["frames"],restored=touched,bytes=stage.stat().st_size,
+        record = dict(start=row["start"],frames=row["frames"],restored=touched,region_stats=regions,
+                      bytes=stage.stat().st_size,
                       sha256=sha(stage),seconds=round(time.monotonic()-start,3))
         stage.replace(part)
         save(receipt,record)
@@ -211,7 +246,7 @@ def dispatch(tasks, fn, options, work, record, tick=None):
     if not tasks:
         return
     ids = gpu_ids(options)
-    phase = "scan" if fn is scan_part else "render"
+    phase = {scan_part: "scan", recheck_part: "recheck"}.get(fn, "render")
     with GpuStats(ids,work/f"gpu-{phase}.json",phase) as stats:
         if (phase == "render" and options.get("scheduler") == "window"
                 and any(t[3]["ltx"] for t in tasks)):
@@ -256,21 +291,33 @@ def _dispatch_segments(tasks,fn,options,work,record,tick,ids,stats,phase):
 
 
 def totals(rows):
-    return {key:sum(r[key] for r in rows) for key in
-            ("frames","detected","restore","ltx","basic_only","windows","ltx_with_overlap")}
+    fields = ("frames","detected","restore","ltx","basic_only","windows","ltx_with_overlap",
+              "detected_regions","planned_regions","ltx_regions","track_count","multi_region_frames")
+    counts = {key:sum(r[key] for r in rows) for key in fields}
+    counts["max_regions"] = max((r["max_regions"] for r in rows), default=0)
+    return counts
+
+
+def render_totals(rows):
+    counts = {f"{field}_regions": sum(r.get("region_stats", {}).get(field, 0) for r in rows)
+              for field in ("planned", "blended", "empty_alpha", "missing")}
+    counts["restored"] = sum(row["restored"] for row in rows)
+    return counts
+
+
+PHASE_LABELS = {"scan": "Scan", "render": "Restore", "recheck": "Recheck"}
 
 
 def track_phase(phase, work, meta, options, tasks, fn, completed):
     """The coordinator owns one bar. Only committed segments count on restart."""
-    scanning = phase == "scan"
     total = meta["frames"]
     initial = sum(row["frames"] for row in completed)
     n = len(completed) + len(tasks)
-    lengths = [(t[4]-t[3]) if scanning else t[3]["frames"] for t in tasks]
+    lengths = [t[3]["frames"] if phase == "render" else t[4]-t[3] for t in tasks]
     start_time = time.monotonic()
     last_write = start_time
     shown = initial
-    with progress("Scan" if scanning else "Restore", total, initial=initial) as bar:
+    with progress(PHASE_LABELS[phase], total, initial=initial) as bar:
         def tick(active, committed, window_stats=None):
             nonlocal shown, last_write
             saved = sum(row["frames"] for row in completed)
@@ -278,10 +325,16 @@ def track_phase(phase, work, meta, options, tasks, fn, completed):
             pending = sum(min(max(v, 0), lengths[i]-1) for i,v in active.items())
             count = max(shown, saved + pending)
             now = time.monotonic()
-            stats = (totals(completed) if scanning else
-                     {"restored":sum(row["restored"] for row in completed)})
-            field = "ltx" if scanning else "restored"
-            postfix = f"seg={len(completed)}/{n}, {field}={stats[field]}"
+            if phase == "scan":
+                stats = totals(completed)
+                field, regions = "ltx", "planned_regions"
+            elif phase == "render":
+                stats = render_totals(completed)
+                field, regions = "restored", "blended_regions"
+            else:
+                stats = {k: sum(r[k] for r in completed) for k in ("residual_frames", "region_hits")}
+                field, regions = "residual_frames", "region_hits"
+            postfix = f"seg={len(completed)}/{n}, {field}={stats[field]}, regions={stats[regions]}"
             if window_stats:
                 stats.update(window_stats)
                 postfix += f", win={stats['windows_done']}/{stats['windows_total']}"
@@ -309,12 +362,22 @@ def scan(src, work, meta, opts):
     for a in range(0,meta["frames"],step):
         b = min(meta["frames"],a+step)
         receipt = folder/f"{a:09d}.json"
-        if receipt.exists() and (receipt.with_suffix(".masks").is_file() or (work/"done"/receipt.name).exists()):
+        committed = (work/"done"/receipt.name).exists()
+        if committed and not receipt.exists():
+            raise ValueError("Missing scan record for a committed segment. Use a new --job-name.")
+        if receipt.exists() and (receipt.with_suffix(".masks").is_file() or committed):
             row = load(receipt)
             if (row["start"],row["end"])!=(a,b):
                 raise ValueError("Bad scan checkpoint")
             rows.append(row)
         else:
+            # A new scan can assign the same track ID to a different crop.
+            # Invalidate all cached windows in this segment before re-scanning.
+            stale = work/"windows"/receipt.stem
+            if stale.is_symlink():
+                raise ValueError("Refusing a linked window cache")
+            if stale.is_dir():
+                shutil.rmtree(stale)
             tasks.append((src,meta,folder,a,b))
     n = len(rows)+len(tasks)
     track_phase("scan", work, meta, opts, tasks, scan_part, rows)
@@ -327,10 +390,38 @@ def scan(src, work, meta, opts):
     return rows
 
 
+def recheck(target, work, meta, options, digest):
+    """Commit numeric receipts independently of rendering. Never mix two output files."""
+    from residuals import write_report
+
+    folder = work/"recheck"
+    folder.mkdir(exist_ok=True)
+    signature = dict(sha256=digest, version=meta["version"], detector=meta["detector"],
+                     rf_tiles=meta.get("rf_tiles", False), seconds=meta["seconds"])
+    marker = folder/"source.json"
+    if marker.exists() and load(marker) != signature:
+        raise ValueError("Recheck input changed. Use a new --job-name.")
+    save(marker, signature)
+    step = meta["seconds"]*meta["fps"]
+    rows, tasks = [], []
+    for a in range(0, meta["frames"], step):
+        b = min(meta["frames"], a+step)
+        receipt = folder/f"{a:09d}.json"
+        if receipt.exists():
+            row = load(receipt)
+            if (row["start"], row["end"], row["frames"]) != (a, b, b-a):
+                raise ValueError("Invalid recheck checkpoint")
+            rows.append(row)
+        else:
+            tasks.append((target, meta, folder, a, b))
+    track_phase("recheck", work, meta, options, tasks, recheck_part, rows)
+    return write_report(rows, meta, work)
+
+
 def log(work,phase,done,n,*,announce=True,**extra):
     data=dict(phase=phase,completed=done,segments=n,**extra)
     save(work/"status.json",data)
-    if announce and not (phase in ("scan", "render") and progress_enabled() and sys.stdout.isatty()):
+    if announce and not (phase in PHASE_LABELS and progress_enabled() and sys.stdout.isatty()):
         print(json.dumps(data),flush=True)
 
 
@@ -364,18 +455,23 @@ def watch(work):
                 if bar is not None and (phase != previous["phase"] or count < bar.n or total != bar.total):
                     # A fast job can advance to the next phase between two polls.
                     # Only mark a bar complete when that transition proves success.
-                    finished = {"scan": ("scanned", "render", "mux", "split", "complete"),
-                                "render": ("mux", "split", "complete")}
+                    finished = {"scan": ("scanned", "render", "mux", "split", "recheck", "complete"),
+                                "render": ("mux", "split", "recheck", "complete"),
+                                "recheck": ("complete",)}
                     if phase in finished[previous["phase"]]:
                         bar.set_postfix_str("", refresh=False)
                         bar.update(bar.total - bar.n)
                     bar.close()
                     bar = None
-                if phase in ("scan","render") and progress_enabled():
+                if phase in PHASE_LABELS and progress_enabled():
                     if bar is None:
-                        bar = progress("Scan" if phase=="scan" else "Restore", total,
+                        bar = progress(PHASE_LABELS[phase], total,
                                        initial=count, unit="frame" if frames else "seg")
                     detail = f"seg={data['completed']}/{data['segments']}"
+                    for key in ("blended_regions", "planned_regions", "region_hits"):
+                        if key in data:
+                            detail += f", {key}={data[key]}"
+                            break
                     if "windows_total" in data:
                         detail += f", win={data['windows_done']}/{data['windows_total']}"
                     if data.get("fps"):
@@ -422,7 +518,14 @@ def render(src, work, meta, options, rows, target):
     track_phase("render", work, meta, options, tasks, render_part, verified)
     if len(verified)!=len(parts) or sum(r["frames"] for r in verified)!=meta["frames"]:
         raise RuntimeError("Incomplete render")
-    log(work,"mux",len(rows),len(rows))
+    counts = render_totals(verified)
+    save(work/"regions.json", dict(fps=meta["fps"], totals=counts, parts=[
+        dict(start=r["start"], frames=r["frames"], **r["region_stats"])
+        for r in sorted(verified, key=lambda r: r["start"])]))
+    if counts["empty_alpha_regions"]:
+        print(f"Warning: {counts['empty_alpha_regions']} empty region masks. See {work/'regions.json'}",
+              file=sys.stderr, flush=True)
+    log(work,"mux",len(rows),len(rows),**counts)
     save(work/"publishing.json",{"target":target.name})
     finalize(parts,src,target,meta["fps"],meta["frames"],meta["width"],meta["height"])
 
@@ -444,22 +547,23 @@ def preflight(args):
 
 def run(args):
     src=args.input.resolve()
-    work=ROOT/"work"/args.input.stem
-    target=ROOT/"output"/(args.input.stem+".mp4")
-    downloads=ROOT/"output"/(args.input.stem+"-parts")
-    if not args.input.stem.strip(". "):
-        raise ValueError("Use a non-empty file stem")
+    name = args.job_name if args.job_name is not None else args.input.stem
+    if not name.strip(". ") or Path(name).name != name or "\\" in name:
+        raise ValueError("Use a single non-empty file stem for --job-name")
+    work=ROOT/"work"/name
+    target=ROOT/"output"/(name+".mp4")
+    downloads=ROOT/"output"/(name+"-parts")
     if args.action=="status":
         if args.watch:
             watch(work)
             return
-        for name in ("status.json","plan.json"):
-            if (work/name).exists():
-                row=load(work/name)
+        for filename in ("status.json","plan.json","regions.json","residuals.json"):
+            if (work/filename).exists():
+                row=load(work/filename)
                 print(json.dumps(row.get("totals",row)))
         if (work/"pause").exists():
             print("Pause requested")
-        for phase in ("scan","render"):
+        for phase in ("scan","render","recheck"):
             path=work/f"gpu-{phase}.json"
             if path.exists():
                 snapshot=load(path)
@@ -489,14 +593,18 @@ def run(args):
         for p in (work/"scan",work/"done",work/"parts",work/"tmp",target.parent):
             p.mkdir(exist_ok=True,parents=True)
         meta=dict(probe(src),sha256=sha(src),seconds=args.seconds,min_side=args.ltx_min_size/100,
-                  detector=args.detector)
+                  detector=args.detector, rf_tiles=args.detector=="rf" and args.rf_tiles)
         manifest=work/"source.json"
         if manifest.exists() and load(manifest)!=meta:
-            raise ValueError("Input or scan settings changed. Use another input filename.")
+            raise ValueError(f"Input, scan version or settings changed. Use a new --job-name (e.g. {name}-v2).")
         save(manifest,meta)
         opts=vars(args).copy()
         if opts["scheduler"] == "auto":
             opts["scheduler"] = "window" if not meta["min_side"] and args.precision=="bf16" else "segment"
+        settings=dict(model=MODEL,precision=args.precision,crf=args.crf,compile=args.compile)
+        cfg=work/"render.json"
+        if args.action!="scan" and cfg.exists() and load(cfg)!=settings:
+            raise ValueError("Do not mix render settings. Use a new --job-name.")
         if not target.exists():
             preflight(args)
             if args.action=="render":
@@ -507,16 +615,15 @@ def run(args):
                 rows=scan(src,work,meta,opts)
             if args.action=="scan":
                 return
-            settings=dict(model=MODEL,precision=args.precision,crf=args.crf,compile=args.compile)
-            cfg=work/"render.json"
-            if cfg.exists() and load(cfg)!=settings:
-                raise ValueError("Do not mix render settings. Use a different input filename.")
             if not any(r["restore"] for r in rows):
                 raise RuntimeError("No eligible regions found. No output was generated.")
             save(cfg,settings)
             render(src,work,meta,opts,rows,target)
         elif not (work/"publishing.json").is_file():
             raise FileExistsError("Output exists, refusing to overwrite.")
+        elif args.action=="scan":
+            print(json.dumps(load(work/"plan.json")["totals"]))
+            return
         else:
             _validate(src,target,meta["fps"],meta["frames"],meta["width"],meta["height"])
         plan=load(work/"plan.json")
@@ -526,8 +633,14 @@ def run(args):
         n=len(plan["parts"])
         log(work,"split",n,n)
         manifest=split_downloads(target,downloads,args.part_mb)
-        log(work,"complete",n,n,mp4_parts=len(load(manifest)["parts"]))
-        print(target,manifest,sep="\n")
+        split=load(manifest)
+        print(target,manifest,sep="\n",flush=True)
+        counts = load(work/"regions.json")["totals"]
+        if args.recheck:
+            checked = recheck(target, work, meta, opts, split["source_sha256"])
+            counts.update({k:checked[k] for k in ("residual_frames","continuous_frames","interval_count")})
+            print(work/"residuals.csv",flush=True)
+        log(work,"complete",n,n,mp4_parts=len(split["parts"]),rechecked=args.recheck,**counts)
 
 
 if __name__=="__main__":
@@ -535,6 +648,7 @@ if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("action",choices=["run","scan","render","pause","status"])
     p.add_argument("input",type=Path)
+    p.add_argument("--job-name",help="Override the work and output stem to keep prior jobs separate.")
     p.add_argument("--gpus",type=int,default=8,help="Number of visible GPUs, one worker per GPU")
     p.add_argument("--scheduler",choices=["auto","window","segment"],default="auto",
                    help="Auto uses windows for all-LTX BF16, segments for mixed or INT8 jobs.")
@@ -546,6 +660,10 @@ if __name__=="__main__":
                    help="bf16: native non-distilled LTX-2.5 Dev. int8: original Kiyo checkpoint.")
     p.add_argument("--compile",action="store_true")
     p.add_argument("--detector",choices=["rf","grid"],default="rf")
+    p.add_argument("--rf-tiles", action=argparse.BooleanOptionalAction, default=True,
+                   help="Supplement the full-frame RF scan with four overlapping tiles.")
+    p.add_argument("--recheck", action=argparse.BooleanOptionalAction, default=True,
+                   help="Scan the final MP4 and report suspected residuals after splitting.")
     p.add_argument("--ltx-min-size",type=float,default=0,
                    help="Box side as a percentage of frame height. 0 routes every eligible track to LTX.")
     p.add_argument("--part-mb",type=float,default=100)
