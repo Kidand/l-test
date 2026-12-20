@@ -102,7 +102,7 @@ def workload(records,meta):
                 ltx=len(ltx),basic_only=len(basic-ltx),windows=windows,ltx_with_overlap=work)
 
 
-def decode_scan(src,meta,a,b,hw):
+def decode_scan(src,meta,a,b,hw,progress=None):
     h,w,fps = meta["height"],meta["width"],meta["fps"]
     cmd = ["ffmpeg","-nostdin","-v","error","-xerror","-threads","2","-filter_threads","1"]
     if hw:
@@ -132,6 +132,8 @@ def decode_scan(src,meta,a,b,hw):
                 cut = prev is not None and np.abs(hist-prev).sum() > 0.60*tiny.size
                 records.append([bool(cut),pack(gray)])
                 prev = hist
+                if progress is not None and len(records) % 32 == 0:
+                    progress(len(records))
             if p.stdout.read(1) or p.wait():
                 raise RuntimeError("Scan decoder failed")
         finally:
@@ -140,9 +142,9 @@ def decode_scan(src,meta,a,b,hw):
     return records
 
 
-def scan_one(task):
+def scan_one(task,progress=None):
     source,meta,folder,a,b = task
-    records = decode_scan(source,meta,a,b,False)
+    records = decode_scan(source,meta,a,b,False,progress=progress)
     row = dict(start=a,end=b,**workload(records,meta))
     stem = folder / f"{a:09d}"
     atomic(stem.with_suffix(".masks"),zlib.compress(json.dumps(records,separators=(",",":")).encode(),1))
@@ -191,10 +193,15 @@ def scan(source,work,seconds=30,workers=4):
     status()
     if tasks:
         ctx=multiprocessing.get_context("spawn")
-        with concurrent.futures.ProcessPoolExecutor(max_workers=workers,mp_context=ctx) as pool:
+        from kukkiri.progress_ui import progress
+        with progress("Grid scan", n, initial=resumed) as bar, \
+                concurrent.futures.ProcessPoolExecutor(max_workers=workers,mp_context=ctx) as pool:
             for future in concurrent.futures.as_completed([pool.submit(scan_one,t) for t in tasks]):
-                rows.append(future.result())
-                status()
+                row = future.result()
+                rows.append(row)
+                data = status()
+                bar.set_postfix_str(f"segments={len(rows)}, LTX={data['ltx']}", refresh=False)
+                bar.update(row["frames"])
     rows.sort(key=lambda r:r["start"])
     counts=status()
     if counts["frames"]!=n:

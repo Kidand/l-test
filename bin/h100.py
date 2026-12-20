@@ -31,6 +31,7 @@ os.environ["KUKKIRI_WEIGHTS_ROOT"] = str(WEIGHTS)
 MODEL = "ltx-v1.2"
 from long_scan import info, read_masks, save
 from long_mux import verify_part, finalize, _validate
+from progress_ui import progress, progress_enabled
 
 
 def load(path):
@@ -66,26 +67,38 @@ def probe(path):
     return meta
 
 
-def init_worker(ids, settings):
+def init_worker(ids, settings, counters):
     global worker
+    # Only the parent process writes progress, even with --progress on.
+    os.environ.update(LTEST_PROGRESS="off", TQDM_DISABLE="1", HF_HUB_DISABLE_PROGRESS_BARS="1")
     gpu = ids.get(timeout=60)
     os.environ["CUDA_VISIBLE_DEVICES"] = gpu
     os.environ["LTEST_CRF"] = str(settings["crf"])
     os.environ["KUKKIRI_NATIVE_BF16"] = "1" if settings["precision"] == "bf16" else "0"
     os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
     signal.signal(signal.SIGINT, signal.SIG_IGN)
-    worker = SimpleNamespace(gpu=gpu, net=None, restorer=None, settings=settings)
+    worker = SimpleNamespace(gpu=gpu, net=None, restorer=None, settings=settings, counters=counters)
+
+
+def _do_task(index, fn, task):
+    worker.index = index
+    return fn(task)
+
+
+def _report_frames(done):
+    # Absolute counters make repeated and out-of-order updates idempotent.
+    worker.counters[worker.index] = done
 
 
 def scan_part(task):
     src,meta,folder,start,end = task
     if worker.settings["detector"] == "grid":
         from long_scan import scan_one
-        return scan_one(task)
+        return scan_one(task, progress=_report_frames)
     from rf_scan import detector, scan_one
     if worker.net is None:
         worker.net = detector(meta)
-    return scan_one(src,meta,folder,start,end,worker.net)
+    return scan_one(src,meta,folder,start,end,worker.net,progress=_report_frames)
 
 
 def models(ltx, meta):
@@ -142,6 +155,7 @@ def render_part(task):
             detector = SimpleNamespace(replay=read_masks(work/"scan",row,meta),trt=False)
             restorer = models(ltx,meta)
             result = _remaster_once(src,stage,WEIGHTS/MODEL,config=cfg,scratch=scratch,
+                progress=lambda event: _report_frames(event.frames_done),
                 frame_range=(row["start"],row["end"]),part=True,input_matrix=meta["matrix"],
                 cached_models=(detector,restorer))
             touched = result.frames_touched
@@ -163,7 +177,7 @@ def render_part(task):
         shutil.rmtree(scratch,ignore_errors=True)
 
 
-def dispatch(tasks, fn, options, work, record):
+def dispatch(tasks, fn, options, work, record, tick=None):
     """Bind each spawned process before importing CUDA, then assign the next free segment."""
     if not tasks:
         return
@@ -177,21 +191,26 @@ def dispatch(tasks, fn, options, work, record):
     q = ctx.Queue()
     for gpu in ids:
         q.put(gpu)
-    iterator = iter(tasks)
+    counters = ctx.Array("q", len(tasks))
+    iterator = enumerate(tasks)
     with futures.ProcessPoolExecutor(max_workers=min(len(ids),len(tasks)),mp_context=ctx,
-            initializer=init_worker,initargs=(q,options)) as pool:
-        pending = set()
+            initializer=init_worker,initargs=(q,options,counters)) as pool:
+        pending = {}
         while True:
             while len(pending)<len(ids) and not (work/"pause").exists():
-                task = next(iterator,None)
-                if task is None:
+                item = next(iterator,None)
+                if item is None:
                     break
-                pending.add(pool.submit(fn,task))
+                index,task = item
+                pending[pool.submit(_do_task,index,fn,task)] = index
             if not pending:
                 break
-            done,pending = futures.wait(pending,return_when=futures.FIRST_COMPLETED)
+            done,_ = futures.wait(pending,timeout=0.5,return_when=futures.FIRST_COMPLETED)
             for future in done:
+                del pending[future]
                 record(future.result())
+            if tick:
+                tick({i:counters[i] for i in pending.values()}, bool(done))
     q.close()
     if (work/"pause").exists():
         raise SystemExit("Paused at verified segment boundaries. Repeat the same command to resume.")
@@ -200,6 +219,42 @@ def dispatch(tasks, fn, options, work, record):
 def totals(rows):
     return {key:sum(r[key] for r in rows) for key in
             ("frames","detected","restore","ltx","basic_only","windows","ltx_with_overlap")}
+
+
+def track_phase(phase, work, meta, options, tasks, fn, completed):
+    """The coordinator owns one bar. Only committed segments count on restart."""
+    scanning = phase == "scan"
+    total = meta["frames"]
+    initial = sum(row["frames"] for row in completed)
+    n = len(completed) + len(tasks)
+    lengths = [(t[4]-t[3]) if scanning else t[3]["frames"] for t in tasks]
+    start_time = time.monotonic()
+    last_write = start_time
+    shown = initial
+    with progress("Scan" if scanning else "Restore", total, initial=initial) as bar:
+        def tick(active, committed):
+            nonlocal shown, last_write
+            saved = sum(row["frames"] for row in completed)
+            # Keep the last frame pending until the segment is verified and saved.
+            pending = sum(min(max(v, 0), lengths[i]-1) for i,v in active.items())
+            count = max(shown, saved + pending)
+            now = time.monotonic()
+            stats = (totals(completed) if scanning else
+                     {"restored":sum(row["restored"] for row in completed)})
+            field = "ltx" if scanning else "restored"
+            bar.set_postfix_str(f"seg={len(completed)}/{n}, {field}={stats[field]}", refresh=False)
+            bar.update(count-shown)
+            shown = count
+            if committed or now-last_write >= 2:
+                fps = (count-initial)/max(0.001,now-start_time)
+                eta = 0 if count == total else max(1, round((total-count)/fps)) if fps else None
+                percent = 100.0 if count == total else min(99.99, round(100*count/total,2))
+                log(work, phase, len(completed), n, announce=committed,
+                    frames_done=count, total_frames=total, percent=percent,
+                    fps=round(fps,2), eta_s=eta, **stats)
+                last_write = now
+        tick({}, True)
+        dispatch(tasks, fn, options, work, completed.append, tick)
 
 
 def scan(src, work, meta, opts):
@@ -217,11 +272,7 @@ def scan(src, work, meta, opts):
         else:
             tasks.append((src,meta,folder,a,b))
     n = len(rows)+len(tasks)
-    log(work,"scan",len(rows),n,**totals(rows))
-    def record(row):
-        rows.append(row)
-        log(work,"scan",len(rows),n,**totals(rows))
-    dispatch(tasks,scan_part,opts,work,record)
+    track_phase("scan", work, meta, opts, tasks, scan_part, rows)
     rows.sort(key=lambda r:r["start"])
     counts=totals(rows)
     if counts["frames"]!=meta["frames"]:
@@ -231,10 +282,73 @@ def scan(src, work, meta, opts):
     return rows
 
 
-def log(work,phase,done,n,**extra):
+def log(work,phase,done,n,*,announce=True,**extra):
     data=dict(phase=phase,completed=done,segments=n,**extra)
     save(work/"status.json",data)
-    print(json.dumps(data),flush=True)
+    if announce and not (phase in ("scan", "render") and progress_enabled() and sys.stdout.isatty()):
+        print(json.dumps(data),flush=True)
+
+
+def running(work):
+    """The scheduler holds the exclusive lock during each scan/render/run."""
+    try:
+        with (work/"lock").open("rb") as lock:
+            fcntl.flock(lock,fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except FileNotFoundError:
+        return False
+    return False
+
+
+def watch(work):
+    """Attach to a running job, including older segment-only status files."""
+    path = work/"status.json"
+    if not path.exists() and not running(work):
+        raise SystemExit("No job found. Start the job before watching it.")
+    bar = previous = None
+    try:
+        while True:
+            active = running(work)
+            data = load(path) if path.exists() else None
+            if data and data != previous:
+                phase = data["phase"]
+                frames = "total_frames" in data
+                count = data["frames_done"] if frames else data["completed"]
+                total = data["total_frames"] if frames else data["segments"]
+                if bar is not None and (phase != previous["phase"] or count < bar.n or total != bar.total):
+                    # A fast job can advance to the next phase between two polls.
+                    # Only mark a bar complete when that transition proves success.
+                    finished = {"scan": ("scanned", "render", "mux", "split", "complete"),
+                                "render": ("mux", "split", "complete")}
+                    if phase in finished[previous["phase"]]:
+                        bar.set_postfix_str("", refresh=False)
+                        bar.update(bar.total - bar.n)
+                    bar.close()
+                    bar = None
+                if phase in ("scan","render") and progress_enabled():
+                    if bar is None:
+                        bar = progress("Scan" if phase=="scan" else "Restore", total,
+                                       initial=count, unit="frame" if frames else "seg")
+                    detail = f"seg={data['completed']}/{data['segments']}"
+                    if data.get("fps"):
+                        detail += f", avg={data['fps']:.2f} fps"
+                    if data.get("eta_s") is not None:
+                        detail += f", ETA={bar.format_interval(data['eta_s'])}"
+                    bar.set_postfix_str(detail, refresh=False)
+                    bar.update(count-bar.n)
+                    bar.refresh()
+                else:
+                    print(json.dumps(data),flush=True)
+                previous = data
+            if not active:
+                break
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if bar is not None:
+            bar.close()
 
 
 def render(src, work, meta, options, rows, target):
@@ -254,11 +368,7 @@ def render(src, work, meta, options, rows, target):
             tasks.append((src,meta,work,row))
     # Long LTX tracks first. A persistent process reuses the model on each card.
     tasks.sort(key=lambda t:(t[3]["ltx_with_overlap"],t[3]["restore"]), reverse=True)
-    log(work,"render",len(verified),len(rows),restored=sum(r["restored"] for r in verified))
-    def record(result):
-        verified.append(result)
-        log(work,"render",len(verified),len(rows),restored=sum(r["restored"] for r in verified))
-    dispatch(tasks,render_part,options,work,record)
+    track_phase("render", work, meta, options, tasks, render_part, verified)
     if len(verified)!=len(parts) or sum(r["frames"] for r in verified)!=meta["frames"]:
         raise RuntimeError("Incomplete render")
     log(work,"mux",len(rows),len(rows))
@@ -289,6 +399,9 @@ def run(args):
     if not args.input.stem.strip(". "):
         raise ValueError("Use a non-empty file stem")
     if args.action=="status":
+        if args.watch:
+            watch(work)
+            return
         for name in ("status.json","plan.json"):
             if (work/name).exists():
                 row=load(work/name)
@@ -366,7 +479,14 @@ if __name__=="__main__":
                    help="Box side as a percentage of frame height. 0 routes every eligible track to LTX.")
     p.add_argument("--part-mb",type=float,default=100)
     p.add_argument("--crf",type=int,default=16)
+    p.add_argument("--progress",choices=["auto","on","off"],
+                   help="tqdm on stderr (default: LTEST_PROGRESS or auto for a terminal)")
+    p.add_argument("--watch",action="store_true",help="Follow a background job with status --watch")
     a=p.parse_args()
+    if a.watch and a.action!="status":
+        p.error("--watch requires the status action")
+    if a.progress is not None:
+        os.environ["LTEST_PROGRESS"]=a.progress
     if not (1<=a.gpus<=128 and 1<=a.seconds<=300 and 0<=a.ltx_min_size<=100
             and 0.01<=a.part_mb<=10000 and 0<=a.crf<=51):
         p.error("Invalid GPU count, segment length, area, part size or CRF")

@@ -5,11 +5,15 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import tempfile
 from fractions import Fraction
 from pathlib import Path
+
+if __package__:
+    from .progress_ui import progress
+else:
+    from progress_ui import progress
 
 
 def _output(command):
@@ -51,6 +55,31 @@ def _audio_hash(path):
     return digest.strip()
 
 
+def run_ffmpeg_progress(command, desc, frames, *, cwd=None):
+    """Stream only FFmpeg's numeric progress, never its media or diagnostics."""
+    cmd = [command[0], "-nostats", "-stats_period", "1", "-progress", "pipe:1", *command[1:]]
+    last = None
+    ended = False
+    with progress(desc, frames, unit="frame") as bar, subprocess.Popen(
+            cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL) as proc:
+        try:
+            for line in proc.stdout:
+                key, _, value = line.strip().partition(b"=")
+                if key == b"frame" and value.strip().isdigit():
+                    current = int(value)
+                    if last is None or current > last:
+                        bar.update(min(current, frames) - min(last or 0, frames))
+                    last = current
+                elif key == b"progress" and value == b"end":
+                    ended = True
+            if proc.wait() or last != frames or not ended:
+                raise RuntimeError(f"{desc} failed or reported an unexpected frame count")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
 def _join(parts, source, target, fps):
     # Each part starts at a keyframe and has no B-frames. A single timestamp
     # counter avoids the per-segment rounding and AAC priming of container cuts.
@@ -63,12 +92,16 @@ def _join(parts, source, target, fps):
         "-video_track_timescale", str(fps * 3000), "-avoid_negative_ts", "disabled",
         "-movflags", "+faststart", "-f", "mp4", str(target),
     ]
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL) as mux:
+    total = sum(Path(part).stat().st_size for part in parts)
+    with progress("Mux", total, unit="B", unit_scale=True) as bar, subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL) as mux:
         try:
             for part in parts:
                 with Path(part).open("rb") as stream:
-                    shutil.copyfileobj(stream, mux.stdin, 4 * 1024 * 1024)
+                    while block := stream.read(4 << 20):
+                        mux.stdin.write(block)
+                        bar.update(len(block))
             mux.stdin.close()
             if mux.wait():
                 raise RuntimeError("Mux failed")
@@ -101,13 +134,10 @@ def _validate(source, target, fps, frames, width, height):
             and _audio_hash(source) == _audio_hash(target)):
         raise RuntimeError("AAC stream check failed")
     # Decode through a null sink, with no frames, sound, or thumbnails saved.
-    counters = _output(["ffmpeg", "-nostdin", "-v", "error", "-xerror",
-                        "-stats_period", "30", "-progress", "pipe:1", "-threads", "4",
-                        "-i", str(target), "-map", "0:v:0", "-map", "0:a:0?",
-                        "-fps_mode", "passthrough", "-f", "null", "-"])
-    counts = re.findall(rb"^frame=(\d+)$", counters, re.M)
-    if not counts or int(counts[-1]) != frames or b"progress=end" not in counters:
-        raise RuntimeError("Final decode check failed")
+    run_ffmpeg_progress(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-threads", "4",
+                         "-i", str(target), "-map", "0:v:0", "-map", "0:a:0?",
+                         "-fps_mode", "passthrough", "-f", "null", "-"],
+                        "Verify decode", frames)
 
 
 def finalize(parts: list[Path], source: Path, dest: Path, fps: int, frames: int,

@@ -61,6 +61,18 @@ tail -f work/test.log
 
 ## 4. 查看进度、暂停及续跑
 
+前台运行时，终端自动显示 `tqdm`。扫描和修复各有一条进度条，主进程汇总各卡的帧数、速度、预计剩余时间和已完成分段。扫描条的 `ltx`、修复条的 `restored` 仅统计已经写入断点的分段。当前帧数还包括各卡正在处理的部分，恢复任务时从已确认的断点继续。模型下载与校验、成片合并、解码验证和下载分片也有进度提示。
+
+使用 `nohup` 时默认保留逐段 JSON 日志。另开终端，在项目目录运行以下命令即可跟踪同一任务。文件名应和启动任务时一致。按 `Ctrl+C` 只退出监视，不会暂停处理。
+
+```bash
+.venv/bin/python bin/h100.py status input/test.mp4 --watch
+```
+
+新版在扫描和修复期间约每两秒更新 `status.json`，含 `frames_done`、`total_frames`、`percent`、`fps` 和 `eta_s`。刚启动或加载模型时 ETA 可能为空。旧任务仍可监视，按已完成分段显示。合并、校验和分片的细进度显示在原前台终端，监视命令显示对应阶段。可通过 `--progress on` 强制显示，或用 `--progress off` 关闭。独立下载、分片脚本使用环境变量 `LTEST_PROGRESS=auto|on|off`。
+
+只查看一次状态或请求暂停可分别执行以下命令。
+
 ```bash
 .venv/bin/python bin/h100.py status input/test.mp4
 .venv/bin/python bin/h100.py pause input/test.mp4

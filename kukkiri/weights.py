@@ -7,6 +7,8 @@ import sys
 import urllib.request
 from pathlib import Path
 
+from kukkiri.progress_ui import progress, progress_enabled
+
 VERSION = "v4"
 BASE = "https://huggingface.co/treehog/kukkiri/resolve/main"
 BASE_URL: str | None = f"{BASE}/{VERSION}"
@@ -271,11 +273,22 @@ def default_dir(version: str = VERSION) -> Path:
     return per_user
 
 
-def _sha256(path: Path) -> str:
+def _hash_bytes(path: Path):
+    """Hash a completed file or a resumable prefix and report only bytes actually read."""
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
+    size, got = path.stat().st_size, 0
+    show = size >= (1 << 20) and os.getenv("KUKKIRI_WATCHABLE") != "1" and progress_enabled()
+    with path.open("rb") as f, progress(f"SHA256 {path.name}", size, unit="B", unit_scale=True,
+                                       enabled=show) as bar:
+        for block in iter(lambda: f.read(4 << 20), b""):
             h.update(block)
+            got += len(block)
+            bar.update(len(block))
+    return h, got
+
+
+def file_sha256(path: Path) -> str:
+    h, _ = _hash_bytes(path)
     return h.hexdigest()
 
 
@@ -289,7 +302,7 @@ def _by_hand(folder: Path, version: str, name: str) -> list[Path]:
 def _adopt(target: Path, sources: list[Path], size: int, sha: str, log, copy: bool = False) -> bool:
     for src in (p for p in sources if p.is_file() and p.stat().st_size == size and p != target):
         log(f"found {src}, checking it ({size / 1e6:.0f} MB)")
-        if _sha256(src) != sha:
+        if file_sha256(src) != sha:
             log(f"{src} does not match the release (damaged or incomplete): not used")
             continue
         try:
@@ -315,7 +328,7 @@ def _onnx_fits(dest: Path, version: str, local: str) -> bool:
     det = (Path(local).parent.parent / "detector.safetensors").as_posix()
     want = next(sha for d, _, sha in RELEASES[version][1].values() if d == det)
     path = place(dest, version, det)
-    if not path.is_file() or _sha256(path) != want:
+    if not path.is_file() or file_sha256(path) != want:
         return False
     _drop_stale_derived(path.parent)
     return True
@@ -329,7 +342,7 @@ def _stamp_release_onnx(dest: Path, version: str) -> None:
         if not local.endswith(".onnx") or not onnx.is_file() or not det.is_file() or (det.parent / STAMP).is_file():
             continue
         want = next(h for d, _, h in table if d == det_local)
-        if _sha256(onnx) == sha and _sha256(det) == want:
+        if file_sha256(onnx) == sha and file_sha256(det) == want:
             (det.parent / STAMP).write_text(want + "\n")
 
 
@@ -362,7 +375,7 @@ def verify(dest: Path, version: str = VERSION) -> list[str]:
         if local.endswith(".onnx") and not NEEDS_ONNX or not _needed(dest, version, key):
             continue
         p = place(dest, version, local)
-        if not p.is_file() or p.stat().st_size != size or _sha256(p) != sha:
+        if not p.is_file() or p.stat().st_size != size or file_sha256(p) != sha:
             bad.append(name)
     return bad
 
@@ -380,26 +393,38 @@ def _fetch(url: str, part: Path, size: int, log, retries: int = RETRIES, wait_s:
     if part.exists() and part.stat().st_size <= size:
         if part.stat().st_size:
             log(f"continuing from {part.stat().st_size / 1e6:.0f} MB (checking what is there first)")
-        with open(part, "rb") as f:
-            for block in iter(lambda: f.read(1 << 24), b""):
-                h.update(block)
-                got += len(block)
+        h, got = _hash_bytes(part)
     else:
         part.unlink(missing_ok=True)
     failures = 0
+    # The desktop worker sends a machine-readable percentage to Qt over a pipe.
+    gui = os.environ.get("KUKKIRI_WATCHABLE") == "1"
+    enabled = not gui and progress_enabled()
+    plain = not enabled and not gui and os.getenv("LTEST_PROGRESS", "auto").strip().lower() != "off"
     while got < size:
         req = urllib.request.Request(url, headers={"Range": f"bytes={got}-"} if got else {})
         try:
             with urllib.request.urlopen(req, timeout=READ_TIMEOUT_S) as r:
                 if got and r.status != 206:
                     h, got = hashlib.sha256(), 0
-                with open(part, "ab" if got else "wb") as f:
+                # Start each attempt at the effective offset, including when the server ignores Range.
+                last_log = time.monotonic()
+                with open(part, "ab" if got else "wb") as f, progress(
+                    f"Download {part.stem}", size, initial=got, unit="B", unit_scale=True, enabled=enabled
+                ) as bar:
                     for block in iter(lambda: r.read(1 << 20), b""):
                         f.write(block)
                         h.update(block)
                         got += len(block)
                         failures = 0
-                        print(f"\rdownload: {100 * got / size:5.1f}%", end="", file=sys.stderr, flush=True)
+                        if gui:
+                            print(f"\rdownload: {100 * got / size:5.1f}%", end="", file=sys.stderr, flush=True)
+                        elif plain and (got == size or time.monotonic() - last_log >= 10):
+                            print(f"download: {100 * got / size:5.1f}%", file=sys.stderr, flush=True)
+                            last_log = time.monotonic()
+                        bar.update(len(block))
+                if gui:
+                    print(file=sys.stderr)
             if got < size:
                 raise ConnectionError("the connection closed early")
         except (OSError, urllib.error.URLError, ConnectionError, http.client.HTTPException) as e:
@@ -481,7 +506,6 @@ def download(dest: Path, base_url: str | None = None, log=print, version: str = 
                 page = f"{root.replace('/resolve/', '/tree/')} (folders {folders})"
             raise RuntimeError(f"{e}. Still missing: {', '.join(left)}. Without a connection, download them from {page} "
                                f"into {dest} and start again") from e
-        print(file=sys.stderr)
         if got != size or h.hexdigest() != sha:
             part.unlink(missing_ok=True)
             raise RuntimeError(f"{name}: download does not match the release (size {got}, sha256 {h.hexdigest()})")
@@ -529,7 +553,7 @@ def _drop_stale_derived(d: Path) -> None:
     src = d / "detector.safetensors"
     if not src.is_file():
         return
-    digest = _sha256(src)
+    digest = file_sha256(src)
     stamp = d / STAMP
     if stamp.is_file() and stamp.read_text().strip() == digest:
         return
@@ -572,7 +596,7 @@ def own_restore_detector(weights_dir: Path, version: str | None) -> Path | None:
     stamp = r / STAMP
     if stamp.is_file():
         return r if stamp.read_text().strip() != shipped[2] else None
-    if _sha256(src) != shipped[2]:
+    if file_sha256(src) != shipped[2]:
         return r
     stamp.write_text(shipped[2] + "\n")
     return None
@@ -630,7 +654,6 @@ def fetch_lora(weights_dir: Path, version: str, log=print) -> Path:
     part = dest.with_name(f"{LORA_FILE}.part")
     log(f"downloading the kiyo-ltx adapter for --ltx-strength ({size / 1e9:.1f} GB, once)")
     h, got = _fetch(f"{_base()}/{version}/kiyo-{version}-lora.safetensors", part, size, log)
-    print(file=sys.stderr)
     if got != size or h.hexdigest() != sha:
         part.unlink(missing_ok=True)
         raise RuntimeError(f"kiyo-{version}-lora.safetensors: download does not match the release")

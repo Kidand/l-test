@@ -10,7 +10,17 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+
+if __package__:
+    from .long_mux import run_ffmpeg_progress
+    from .progress_ui import progress
+else:
+    if __name__ == "__main__":
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from long_mux import run_ffmpeg_progress
+    from progress_ui import progress
 
 
 def sha256(path):
@@ -111,7 +121,7 @@ def _segment(src, dest, ends, first=1):
            "-segment_format_options", "movflags=+faststart:avoid_negative_ts=disabled",
            "-reset_timestamps", "1", "-segment_frames", cuts, "-segment_start_number", str(first),
            "part-%04d.mp4"]
-    subprocess.run(cmd, cwd=dest, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    run_ffmpeg_progress(cmd, "Split MP4", ends[-1], cwd=dest)
 
 
 def _check_part(path, start, end, index):
@@ -138,14 +148,16 @@ def _publish(source, directory, target_mb):
         if any(prior.get(k) != v for k, v in identity.items()):
             raise FileExistsError("Choose a separate download directory for another source or size")
         valid = bool(prior["parts"])
-        for i, row in enumerate(prior["parts"], 1):
-            path = directory/f"part-{i:04d}.mp4"
-            if path.name != row["file"] or path.is_symlink():
-                raise ValueError("Invalid part in download directory")
-            if not path.exists():
-                valid = False
-            elif sha256(path) != row["sha256"]:
-                raise FileExistsError(f"Changed part {i}; preserve it in a separate directory before retrying")
+        with progress("Check existing parts", len(prior["parts"]), unit="part") as bar:
+            for i, row in enumerate(prior["parts"], 1):
+                path = directory/f"part-{i:04d}.mp4"
+                if path.name != row["file"] or path.is_symlink():
+                    raise ValueError("Invalid part in download directory")
+                if not path.exists():
+                    valid = False
+                elif sha256(path) != row["sha256"]:
+                    raise FileExistsError(f"Changed part {i}; preserve it in a separate directory before retrying")
+                bar.update(1)
         if valid:
             return manifest
     points, audio, _ = inspect_mp4(source)
@@ -157,10 +169,12 @@ def _publish(source, directory, target_mb):
             raise RuntimeError("Unexpected number of output parts")
         rows = []
         start = 0
-        for i, end in enumerate(ends, 1):
-            row = _check_part(stage/f"part-{i:04d}.mp4", start, end, i)
-            rows.append(row)
-            start = end
+        with progress("Verify parts", len(ends), unit="part") as bar:
+            for i, end in enumerate(ends, 1):
+                row = _check_part(stage/f"part-{i:04d}.mp4", start, end, i)
+                rows.append(row)
+                start = end
+                bar.update(1)
         if sum(row["audio_packets"] for row in rows) != audio:
             raise RuntimeError("Audio packet count changed during splitting")
         data = dict(**identity, video_frames=points[-1][0], audio_packets=audio, parts=rows)

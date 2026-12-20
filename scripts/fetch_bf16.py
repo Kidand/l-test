@@ -3,7 +3,6 @@
 
 import argparse
 import fcntl
-import hashlib
 import logging
 import os
 from pathlib import Path
@@ -13,6 +12,10 @@ import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from kukkiri.progress_ui import progress_enabled
+from kukkiri.weights import file_sha256
+
 REPO = "Lightricks/LTX-2.5"
 FILE = "diffusion_models/ltx-2.5-22b-dev-transformer-bf16.safetensors"
 # Hugging Face model metadata, siblings[].lfs.sha256, not the Xet object ID.
@@ -26,9 +29,7 @@ def verify(path: Path) -> None:
     if not path.is_file() or path.stat().st_size != SIZE:
         raise SystemExit(f"Expected the official Dev BF16 transformer ({SIZE:,} bytes).")
     print("Checking the full SHA-256 digest...", flush=True)
-    with path.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    if digest != SHA256:
+    if file_sha256(path) != SHA256:
         raise SystemExit("BF16 file failed SHA-256 verification. Check its origin and revision.")
 
 
@@ -36,6 +37,13 @@ def download(folder: Path) -> Path:
     # Never forward a gated-repo token to a configured third-party mirror.
     os.environ.update(HF_ENDPOINT="https://huggingface.co", HF_HUB_DISABLE_TELEMETRY="1",
                       HF_HUB_DISABLE_XET="1", HF_HUB_VERBOSITY="error", HF_DEBUG="0")
+    # Reuse the Hub's native download bar, including its resumed byte count.
+    # These switches must be set before the first import of huggingface_hub.
+    if not progress_enabled():
+        os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+    elif not sys.stderr.isatty():
+        os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "0"
+        os.environ["TQDM_POSITION"] = "-1"
     logging.disable(logging.CRITICAL)
     from huggingface_hub import get_token, hf_hub_download
 

@@ -120,7 +120,7 @@ def _pack(det, meta, side):
     return [box, float(det.score), bits]
 
 
-def segment(src, meta, net, a, b, hw=False):
+def segment(src, meta, net, a, b, hw=False, progress=None):
     """Scan [a,b) on this worker. The FFmpeg path needs neither NVDEC nor NVENC."""
     if hw:
         raise ValueError("RF-DETR uses software video decoding")
@@ -142,13 +142,15 @@ def segment(src, meta, net, a, b, hw=False):
             cut = prev is not None and np.abs(hist - prev).sum() > 0.60 * len(bins)
             prev = hist
             raw.append([bool(cut), [d for d in dets if d.label in (0, FACE_LABEL)]])
+        if progress is not None:
+            progress(len(raw))
     return [[cut, [item for det in ds if (item := _pack(det, meta, side)) is not None]]
             for cut, ds in _clean_tracks(raw)]
 
 
-def scan_one(source, meta, folder, a, b, net):
+def scan_one(source, meta, folder, a, b, net, progress=None):
     """Publish the completed receipt last so a failed segment is safe to retry."""
-    records = segment(source, meta, net, a, b)
+    records = segment(source, meta, net, a, b, progress=progress)
     row = dict(start=a, end=b, **workload(records, meta))
     stem = Path(folder) / f"{a:09d}"
     atomic(stem.with_suffix(".masks"), zlib.compress(json.dumps(records, separators=(",", ":")).encode(), 1))
