@@ -6,7 +6,9 @@
 
 ## 1. 安装
 
-使用 Linux、Python 3.12、NVIDIA 驱动 580 或更新版本、带 libx265 的 FFmpeg 6+ 和 ffprobe。安装脚本在项目内创建独立虚拟环境，使用 CUDA 13.0 的 PyTorch wheels。建议使用本地 NVMe，给权重预留约 59 GB，另留 Python 环境、输入文件、至少两份成片及临时封装所需的空间。8 卡建议配备 128 GB 以上主机内存。H100 缺少 NVENC，视频解码和 HEVC 编码使用 CPU。
+使用 Linux、Python 3.12、带 libx265 的 FFmpeg 6+ 和 ffprobe。安装脚本复用项目中的 `.venv`，若不存在则新建。建议使用本地 NVMe，给权重预留约 59 GB，另留 Python 环境、输入文件、至少两份成片及临时封装所需的空间。8 卡建议配备 128 GB 以上主机内存。H100 缺少 NVENC，视频解码和 HEVC 编码使用 CPU。
+
+安装脚本按驱动选择 [PyTorch 官方构建](https://pytorch.org/get-started/previous-versions/#v2140)。驱动 580 及以上默认选 `cu130`，550.90.07 默认选 `cu126`。驱动版本只用于选包，安装结束仍实测 GPU 运算。可以用 `LTEST_CUDA=cu126 bash scripts/setup.sh` 或 `LTEST_CUDA=cu130 bash scripts/setup.sh` 显式指定。旧驱动使用 CUDA 12.x 时建议保留默认的非编译模式，参见 [NVIDIA 兼容性说明](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html)。
 
 Ubuntu 24.04 可先装系统依赖。已是 root 时可以去掉 sudo。
 

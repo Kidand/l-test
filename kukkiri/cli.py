@@ -248,15 +248,14 @@ def _gpu_problem() -> str | None:
     if rocm():
         return None if torch.cuda.is_available() else "no usable AMD GPU found (ROCm). Check that ROCm sees it: rocminfo"
     if not torch.cuda.is_available():
-        need = "kukkiri needs an NVIDIA GTX 16-series / RTX 20-series or newer GPU and driver 580 or newer."
+        need = "Check GPU access and the NVIDIA driver's compatibility with the installed PyTorch CUDA build."
         found = _windows_nvidia_adapters() if sys.platform == "win32" else None
         if found == []:
             return f"no NVIDIA GPU found. {need}"
         if found:
             name, version = found[0]
-            update = " Newer drivers: nvidia.com/drivers" if version < 580 else ""
-            return f"found {name} with driver {version:.2f}, which kukkiri cannot use. {need}{update}"
-        return "no usable NVIDIA GPU found. kukkiri needs an NVIDIA GPU and driver 580 or newer."
+            return f"found {name} with driver {version:.2f}, which kukkiri cannot use. {need}"
+        return f"no usable NVIDIA GPU found. {need}"
     major, minor = torch.cuda.get_device_capability()
     if (major, minor) < (7, 5):
         return (f"{torch.cuda.get_device_name()} (compute capability {major}.{minor}) is not supported. "
@@ -897,9 +896,7 @@ def _check(args) -> int:
         found = _windows_nvidia_adapters() if sys.platform == "win32" else None
         driver = f"{found[0][1]:.2f}" if found else None
     if driver and not rocm():
-        old = float(".".join(str(driver).split(".")[:2])) < 580
-        emit("NVIDIA driver", "fail" if old else "ok",
-             "{version}: update to 580 or newer (nvidia.com/drivers)" if old else "{version}", version=driver)
+        emit("NVIDIA driver", "info", "{version}", version=driver)
     if nvidia and not problem:
         free, total = (b / 1e9 for b in torch.cuda.mem_get_info())
         busy = free < 2.0
